@@ -2,7 +2,11 @@
   "$comment": "Reviewed, intentional divergences from the C# reference (m0lte/packet.net). Every entry is a decision with a reason — scripts/parity-check.mjs treats anything NOT listed here as drift and fails CI. Remove an entry when the TS counterpart lands. Scope note: the listener-surface comparison covers C# public METHODS and EVENTS; C# read-only properties (MyCall, IsRunning, ActiveSessions, CurrentSessionParameters, AcceptIncoming) are deliberately outside the extractor — they are inspection conveniences, not behaviour.",
   "parseOptionFlags": {},
   "parsePresets": {},
-  "quirkFlags": {},
+  "quirkFlags": {
+    "Ax25Spec126MdlRetryCountIsOneCounter": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#126 (the MDL retry count is one counter). ax25-ts follows in its own move.",
+    "Ax25Spec127MdlRetryStaysNegotiating": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#127 (the MDL retry stays in negotiating). ax25-ts follows in its own move.",
+    "Ax25Spec128MdlFrmrStopsTm201": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#128 (a FRMR stops TM201). ax25-ts follows in its own move."
+  },
   "quirkPresets": {},
   "xidFlags": {},
   "listenerOptions": {
