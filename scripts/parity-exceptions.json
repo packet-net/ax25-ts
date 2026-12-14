@@ -5,7 +5,8 @@
   "quirkFlags": {
     "Ax25Spec126MdlRetryCountIsOneCounter": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#126 (the MDL retry count is one counter). ax25-ts follows in its own move.",
     "Ax25Spec127MdlRetryStaysNegotiating": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#127 (the MDL retry stays in negotiating). ax25-ts follows in its own move.",
-    "Ax25Spec128MdlFrmrStopsTm201": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#128 (a FRMR stops TM201). ax25-ts follows in its own move."
+    "Ax25Spec128MdlFrmrStopsTm201": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#128 (a FRMR stops TM201). ax25-ts follows in its own move.",
+    "Ax25Spec132MdlAnswersXidCommandWhileNegotiating": "packet.net moved to the 2.3 draft tables (Packet.Ax25.Sdl 0.14.0, packet.net#1012, #1013); this quirk keeps XID negotiation working against figure defect packethacking/ax25spec#132 (an XID command received while negotiating is saved, so it goes unanswered; the quirk answers it at once). ax25-ts follows in its own move."
   },
   "quirkPresets": {},
   "xidFlags": {},
