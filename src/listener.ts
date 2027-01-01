@@ -22,6 +22,7 @@ import {
   createSessionContext,
 } from "./sdl/session-context.js";
 import { SdlSessionDriver } from "./sdl/session-driver.js";
+import { frmrRejectsXid } from "./sdl/session-bindings.js";
 import type { Ax25SessionQuirks } from "./sdl/session-quirks.js";
 import { SegmentationLayer } from "./sdl/segmentation-layer.js";
 import { RealTimerScheduler, type TimerScheduler } from "./sdl/timer-scheduler.js";
@@ -335,6 +336,13 @@ interface CachedSession {
    * buffer. Mirrors the C# listener's `CachedSession.Segmentation`.
    */
   readonly segmentation: SegmentationLayer;
+  /**
+   * Called once, at the next committed transition or when the session is
+   * dropped: what a dial waiting for an earlier one to settle sleeps on.
+   */
+  readonly waiters: Set<() => void>;
+  /** True once the session was evicted or its listener disposed. */
+  dropped: boolean;
 }
 
 /**
@@ -475,6 +483,11 @@ export class Ax25Listener {
    * or torn down before the connect completed; rejects with a timeout
    * error if N2 × T1V elapses with no UA.
    *
+   * A disconnect asked for while an earlier dial to the same peer is still
+   * waiting for its answer is held and acted on when that dial settles. A new
+   * dial waits for that, and for the release it starts, before it sends
+   * anything, rather than being handed a link about to go down.
+   *
    * Whether this dial prefers AX.25 v2.2 (SABME / mod-128, degrading to v2.0 via
    * the FRMR (Spec45) and DM (Spec48) fallbacks) or initiates a plain v2.0
    * (SABM / mod-8) connect follows {@link Ax25ListenerOptions.preferExtendedConnect}
@@ -504,6 +517,7 @@ export class Ax25Listener {
     const peer = typeof remote === "string" ? Callsign.parse(remote) : remote;
     const cached = this.getOrCreateSession(peer);
     this.touchLru(peer);
+    if (isSettling(cached)) await this.waitUntilSettled(cached, peer);
 
     // Drain any stale signals queued from a previous lifecycle on this
     // cached session so we don't fish out an old DL_CONNECT_confirm.
@@ -589,6 +603,43 @@ export class Ax25Listener {
   }
 
   /**
+   * Wait until the cached session holds no saved input and is not releasing a
+   * link. A session saving a disconnect belongs to a dial that has not settled;
+   * one in AwaitingRelease has no arm for a DL-CONNECT request, and its
+   * DL-DISCONNECT confirm would be taken for this dial's refusal. Woken by the
+   * session's own transitions. The budget is a backstop: each T1 retry is
+   * RC × 250 ms + 2 × SRT (figc4.7 Select_T1_Value), so it allows twice the SRT
+   * part and all of the 250 ms steps. Mirrors the C# `WaitForHeldInputsAsync`
+   * and `WaitForReleaseAsync` (packet-net/packet.net#1021, #844).
+   */
+  private async waitUntilSettled(cached: CachedSession, peer: Callsign): Promise<void> {
+    const { n2, t1vMs } = cached.driver.context;
+    const budgetMs = (n2 + 1) * (2 * t1vMs + 125 * n2);
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      wake(cached.waiters);
+    }, budgetMs);
+    try {
+      while (isSettling(cached) && !cached.dropped && !expired) {
+        await new Promise<void>((resolve) => cached.waiters.add(resolve));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (cached.dropped) {
+      throw new Error(
+        `outbound connect to ${peer.toString()} aborted: its session was dropped while an earlier link was still settling.`,
+      );
+    }
+    if (isSettling(cached)) {
+      throw new Error(
+        `outbound connect to ${peer.toString()} timed out after ${(budgetMs / 1000).toFixed(1)}s waiting for an earlier link to settle.`,
+      );
+    }
+  }
+
+  /**
    * Pre-SABM SREJ negotiation for the mod-8 dial (the LinBPQ accommodation gated
    * by {@link Ax25ListenerOptions.preConnectXidNegotiatesSrej}). Sets the context
    * SREJ-capable so the management-data-link's XID offer advertises SREJ +
@@ -620,7 +671,9 @@ export class Ax25Listener {
     };
     cached.mdl.onMdlSignal(onMdl);
 
-    cached.mdl.negotiate();
+    // A probe still running from an earlier dial is what this wait is for.
+    // Another request would be saved (figure C5.2) and start a second exchange.
+    if (!cached.mdl.isNegotiating) cached.mdl.negotiate();
 
     // Optimistic short probe, NOT a full connection-retry budget. A peer that does
     // pre-session XID (BPQ) answers on the FIRST frame — its XID response is immediate
@@ -637,6 +690,7 @@ export class Ax25Listener {
     while (Date.now() < deadline && cached.mdl.isNegotiating) {
       await delay(25);
     }
+    cached.mdl.offMdlSignal(onMdl);
 
     // No confirmed XID negotiation (silent peer / give-up) → the peer can't do
     // SREJ; revert to go-back-N so we never put SREJ on the wire unilaterally.
@@ -791,11 +845,7 @@ export class Ax25Listener {
     }
     // Cancel timers on every cached session so background timer
     // expiries don't fire after stop.
-    for (const cached of this.sessions.values()) {
-      cached.scheduler.cancel("T1");
-      cached.scheduler.cancel("T2");
-      cached.scheduler.cancel("T3");
-    }
+    for (const cached of this.sessions.values()) cancelTimers(cached);
   }
 
   /** Dispose the listener: stop the pump + clear the per-peer cache. */
@@ -803,6 +853,7 @@ export class Ax25Listener {
     if (this.disposed) return;
     this.disposed = true;
     await this.stop();
+    for (const cached of this.sessions.values()) drop(cached);
     this.sessions.clear();
     this.lruOrder.length = 0;
     this.sessionAcceptedListeners.clear();
@@ -956,11 +1007,11 @@ export class Ax25Listener {
       // data-link session (the data-link Connected state has no XID handler,
       // and would FRMR-handle a FRMR as a full link reset):
       //
-      //   • XID *command*            → we are the responder: build + send the
-      //     XID response (the un-transcribed figc5.1 responder path).
+      //   • XID *command*            → we are the responder (figure C5.1).
       //   • XID *response* while negotiating → we are the initiator: figc5.2
       //     applies the negotiated parameters.
-      //   • FRMR while negotiating   → figc5.2 §6.3.2 ¶1 v2.0 fallback.
+      //   • FRMR of our XID while negotiating → figc5.2 §6.3.2 ¶1 v2.0
+      //     fallback. Any other FRMR is the data link's.
       //
       // Outside those, frames fall through to the data-link session unchanged
       // (e.g. a stray XID response with no negotiation → the data-link
@@ -974,7 +1025,11 @@ export class Ax25Listener {
         cached.mdl.onXidReceived(parsed);
         return;
       }
-      if (cached.mdl.isNegotiating && event.name === "FRMR_received") {
+      if (
+        cached.mdl.isNegotiating &&
+        event.name === "FRMR_received" &&
+        frmrRejectsXid(parsed)
+      ) {
         cached.mdl.onFrmrReceived(parsed);
         return;
       }
@@ -1084,9 +1139,7 @@ export class Ax25Listener {
       : reclassifyForDisconnectedCatchAll(event, parsed);
     transient.session.postEvent(transientEvent);
     // Cancel any timers the SDL armed.
-    transient.scheduler.cancel("T1");
-    transient.scheduler.cancel("T2");
-    transient.scheduler.cancel("T3");
+    drop(transient);
   }
 
   private getOrCreateSession(peer: Callsign): CachedSession {
@@ -1197,7 +1250,8 @@ export class Ax25Listener {
     // the C# listener's `new Ax25ManagementDataLink(ctx, scheduler, SendBytes)`.
     const mdl = new Ax25ManagementDataLink(ctx, scheduler, sendFrame);
 
-    const driver = new SdlSessionDriver(
+    const waiters = new Set<() => void>();
+    const driver: SdlSessionDriver = new SdlSessionDriver(
       ctx,
       scheduler,
       {
@@ -1217,15 +1271,48 @@ export class Ax25Listener {
         freezeT1V: this.options.t1Ms !== undefined,
         // The figc4.6 UA-received path raises MDL-NEGOTIATE Request after a
         // successful v2.2 connect; hand it to the MDL driver to open the XID
-        // exchange. Mirrors C#'s sendInternal routing to mdl.Negotiate().
-        mdl: { onMdlNegotiateRequest: () => mdl.negotiate() },
+        // exchange. Not while one is already running: that request would be
+        // saved (figure C5.2) and start a second exchange when the first ends.
+        // Nor when a held disconnect is about to take the link straight down,
+        // which would put an XID command on the air ahead of the DISC
+        // (packet-net/packet.net#1019). Mirrors C#'s sendInternal routing.
+        mdl: {
+          onMdlNegotiateRequest: () => {
+            if (!mdl.isNegotiating && !driver.isHeld("DL_DISCONNECT_request")) {
+              mdl.negotiate();
+            }
+          },
+        },
+        // A negotiation means nothing once the link is down: without this TM201
+        // would go on sending XID commands to a peer we have left. A reset into
+        // an awaiting state keeps the exchange, and transitions within
+        // Disconnected leave a pre-connect probe alone.
+        onTransitionCommitted: (from, to) => {
+          if (
+            from !== "Disconnected" &&
+            from !== "AwaitingRelease" &&
+            (to === "Disconnected" || to === "AwaitingRelease")
+          ) {
+            mdl.stop();
+          }
+          wake(waiters);
+        },
       },
       "Disconnected",
     );
 
     const session = new Ax25ListenerSession(driver);
     sessionRef = session;
-    return { session, driver, scheduler, signals, mdl, segmentation };
+    return {
+      session,
+      driver,
+      scheduler,
+      signals,
+      mdl,
+      segmentation,
+      waiters,
+      dropped: false,
+    };
   }
 
   private addToCache(peer: Callsign, built: CachedSession): void {
@@ -1250,11 +1337,7 @@ export class Ax25Listener {
       const evicted = this.lruOrder.shift();
       if (evicted === undefined) break;
       const cached = this.sessions.get(evicted);
-      if (cached) {
-        cached.scheduler.cancel("T1");
-        cached.scheduler.cancel("T2");
-        cached.scheduler.cancel("T3");
-      }
+      if (cached) drop(cached);
       this.sessions.delete(evicted);
     }
   }
@@ -1287,6 +1370,28 @@ export class Ax25Listener {
       }
     }
   }
+}
+
+/** True while a dial on this session would collide with one still settling. */
+function isSettling(cached: CachedSession): boolean {
+  return cached.driver.hasHeldInputs || cached.driver.currentState === "AwaitingRelease";
+}
+
+function wake(waiters: Set<() => void>): void {
+  const due = [...waiters];
+  waiters.clear();
+  for (const resolve of due) resolve();
+}
+
+function cancelTimers(cached: CachedSession): void {
+  for (const timer of ["T1", "T2", "T3", "TM201"] as const) cached.scheduler.cancel(timer);
+}
+
+/** Retire a session for good: timers off, and any dial waiting on it told. */
+function drop(cached: CachedSession): void {
+  cancelTimers(cached);
+  cached.dropped = true;
+  wake(cached.waiters);
 }
 
 /** Resolve after `ms` milliseconds — the bounded-wait primitive the pre-connect

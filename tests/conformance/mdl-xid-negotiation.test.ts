@@ -184,8 +184,8 @@ describe("v2.2 arc V3 part 2 — MDL XID parameter negotiation", () => {
 
   // 6 — a pre-v2.2 peer answers the XID command with FRMR (§6.3.2 ¶1): the MDL
   // applies the FULL §1436 version-2.0 default set (half-duplex, implicit
-  // reject, mod-8, N1=256, k=7, T1=3000ms, N2=10), confirms, and the link is
-  // usable at mod-8.
+  // reject, mod-8, N1=256, k=7, T1=3000ms, N2=10) and raises MDL-ERROR
+  // Indicate (E), with no confirm (figure C5.2, AX.25 2.3).
   it("FRMR of the XID command applies the full v2.0 defaults", () => {
     const h = TwoStationHarness.build({ extended: true, srej: true, k: 8 });
 
@@ -209,7 +209,8 @@ describe("v2.2 arc V3 part 2 — MDL XID parameter negotiation", () => {
       frmr({
         destination: h.a.context.local,
         source: h.a.context.remote,
-        info: Uint8Array.from([0x00, 0x00, 0x00]),
+        // The first octet is the control field of the frame rejected: XID, P=1.
+        info: Uint8Array.from([0xbf, 0x00, 0x01]),
       }),
     );
 
@@ -224,9 +225,8 @@ describe("v2.2 arc V3 part 2 — MDL XID parameter negotiation", () => {
     expect(h.a.context.t1vMs).toBe(3000); // v2.0 Acknowledge Timer = 3000 ms (§1436)
     expect(h.a.context.segmenterReassemblerEnabled).toBe(false); // v2.2-only
 
-    // MDL confirms completion (a v2.0 connection is made) and returns to Ready.
     expect(h.a.mdlState).toBe("Ready");
-    expect(confirms(h.a)).toBe(1);
+    expect(h.a.mdlSignals).toEqual([{ type: "MDL_ERROR_indicate", code: "E" }]);
   });
 
   // ─── TM201 retry / NM201 exhaustion (error C) ───────────────────────────

@@ -234,7 +234,7 @@ export class Ax25Session {
   /** @internal — called by Ax25Stack when transport stops. */
   _forceDisconnect(): void {
     if (this.driver.currentState !== "Disconnected") {
-      this.driver.setState("Disconnected");
+      this.driver.stopToState("Disconnected");
       this.connectResolver?.reject(new Error("transport stopped"));
       this.connectResolver = null;
       this.disconnectResolver?.resolve();

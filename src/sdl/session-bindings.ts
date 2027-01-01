@@ -38,18 +38,16 @@ import type { TimerScheduler } from "./timer-scheduler.js";
  * fall back to safe defaults (`false` for P/F/command, out-of-window for
  * sequence checks).
  *
- * The `RC_eq_NM201` atom (figc5.2 management retry-limit diamond) is bound by
- * the MDL driver via its `extraBindings`, not here — it reads the MDL context's
- * NM201, which the data-link session has no view of.
+ * The atoms of figures C5.1 and C5.2 (`AC_gt_NM201`, `XID_rejected`) are bound
+ * here too: the MDL driver runs on a context of its own, whose N2 is NM201.
+ *
+ * `Ax25Guard` also carries the atoms of machines this runtime does not run (the
+ * physical layer, the link multiplexer, the segmenter). They are not bound, and
+ * {@link GuardEvaluator} throws naming the atom if one is ever evaluated. Because
+ * the union is wider than what we run, completeness cannot be a compile-time
+ * check; `tests/TableSurface.test.ts` computes the guards the run tables use and
+ * fails on any that is missing here.
  */
-/**
- * Every guard atom the data-link session is responsible for binding: the whole
- * closed set except `RC_eq_NM201`, which belongs to the MDL driver. Excluding
- * it by type rather than by convention is what lets the table below be checked
- * for completeness at compile time.
- */
-type SessionBoundGuard = Exclude<Ax25Guard, "RC_eq_NM201">;
-
 export function createSessionBindings(
   context: Ax25SessionContext,
   scheduler: TimerScheduler,
@@ -122,20 +120,9 @@ export function createSessionBindings(
   // Enquiry_Response's compound: F=1 AND the triggering frame is an
   // RR / RNR / I (a poll-able shape). REJ/SREJ excluded per the figure.
 
-  // The binding table is an object literal typed as a Record over the closed
-  // set, NOT an incrementally-built Map. That is deliberate: a Map built by
-  // .set() type-checks its keys but has no completeness check, so a new atom
-  // arriving in the Ax25Guard union upstream compiles clean here and then
-  // throws GuardEvaluationError the first time the new decision is reached -
-  // on air, on a real link. As a Record it is a compile error instead, which
-  // is the same gate C# gets from its exhaustive switch (CS8509) and Rust from
-  // its catch-all-free match. Found the hard way: ax25spec#40 added
-  // vr_lt_ns_lt_vr_plus_k and this leg was the only one of the three that
-  // would have shipped the gap silently.
-  //
-  // RC_eq_NM201 is excluded by type: the MDL driver supplies it via
-  // extraBindings, since it reads an NM201 the data-link session cannot see.
-  const table: Record<SessionBoundGuard, () => boolean> = {
+  // Keyed by Ax25Guard, so a renamed or mistyped atom is a compile error. A new
+  // atom in a table this runtime runs is caught by tests/TableSurface.test.ts.
+  const table: Partial<Record<Ax25Guard, () => boolean>> = {
     "own_receiver_busy": () => context.ownReceiverBusy,
     "peer_receiver_busy": () => context.peerReceiverBusy,
     "ack_pending": () => context.acknowledgePending,
@@ -233,6 +220,14 @@ export function createSessionBindings(
       const isRNR = sBase === 0x05;
       return isI || isRR || isRNR;
     },
+    // Figure C5.2's retry limit, tested after the same arm's increment, so the
+    // XID command goes out NM201 + 1 times. ax25spec#126: the figures call the
+    // one counter AV, RC and AC.
+    "AC_gt_NM201": () =>
+      context.quirks.ax25Spec126MdlRetryCountIsOneCounter
+        ? context.rc + 1 > context.n2
+        : context.ac > context.n2,
+    "XID_rejected": () => frmrRejectsXid(getFrame()),
   };
 
   // Mutable here so the trigger-scoped quirk below can wrap an entry; the
@@ -259,4 +254,17 @@ export function createSessionBindings(
   }
 
   return bindings;
+}
+
+/**
+ * Figure C5.2's "XID Rejected?": is this FRMR a rejection of our XID command?
+ * The first information octet of a FRMR is the control field of the frame it
+ * rejects (§4.3.3.9), and an XID is 0xAF with P/F masked out. A FRMR with no
+ * information field does not say what it rejects, so while an XID command is
+ * outstanding it is taken as rejecting that. Mirrors the C#
+ * `Ax25SessionBindings.FrmrRejectsXid`.
+ */
+export function frmrRejectsXid(frame: Ax25Frame | null): boolean {
+  const control = frame?.info[0];
+  return control === undefined || (control & 0xef) === 0xaf;
 }

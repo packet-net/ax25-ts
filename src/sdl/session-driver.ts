@@ -86,12 +86,19 @@ export type UnhandledEventHook = (event: Ax25Event, state: string) => void;
  */
 export type TransitionFiredHook = (spec: TransitionSpec, state: string) => void;
 
+/**
+ * Optional hook fired once a transition has committed: its actions have run and
+ * the driver is in `to`. Inputs held by a save are released after it returns.
+ */
+export type TransitionCommittedHook = (from: string, to: string) => void;
+
 /** Hooks the session driver into the surrounding stack. */
 export interface SessionDriverHooks {
   readonly sendFrame: (frame: Ax25Frame) => void;
   readonly emitUpward: (signal: DataLinkSignal) => void;
   readonly onUnhandledEvent?: UnhandledEventHook;
   readonly onTransitionFired?: TransitionFiredHook;
+  readonly onTransitionCommitted?: TransitionCommittedHook;
   readonly subroutines?: SubroutineRegistry;
   /** Timer durations in milliseconds. */
   readonly t1Ms?: number;
@@ -111,10 +118,7 @@ export interface SessionDriverHooks {
   readonly mdl?: MdlDispatcherHooks;
   /**
    * Extra guard bindings merged over the standard {@link createSessionBindings}
-   * table — e.g. the MDL driver's `RC_eq_NM201` (figc5.2 retry-limit diamond),
-   * which reads RC vs NM201 (NM201 lives in the MDL context's N2). Mirrors the
-   * C# `Ax25ManagementDataLink` adding `RC_eq_NM201` over the default binding
-   * table.
+   * table, replacing the standard binding for the same atom.
    */
   readonly extraBindings?: ReadonlyMap<Ax25Guard, () => boolean>;
   /**
@@ -149,6 +153,15 @@ export class SdlSessionDriver {
   private readonly subroutines: SubroutineRegistry;
   private readonly hooks: SessionDriverHooks;
   private readonly pendingEvents: Ax25Event[] = [];
+  /** True while {@link postEvent} is working through the queue. */
+  private dispatching = false;
+  /**
+   * Inputs the current state saved (the figure's Save symbol), head first in
+   * arrival order. They wait for a state that does not save them. Mirrors the
+   * C# `Ax25Session.HeldInputs`.
+   */
+  private readonly heldInputs: Ax25Event[] = [];
+  private releasingHeldInputs = false;
   /**
    * ax25spec#9 (`ax25Spec9AckProgressResetsRc`): set when a committed transition
    * advances V(A) (the peer acknowledged NEW data); consumed at the next
@@ -217,7 +230,7 @@ export class SdlSessionDriver {
     const bindings = new Map<Ax25Guard, () => boolean>(
       createSessionBindings(context, scheduler, () => this.currentTrigger),
     );
-    // Merge any caller-supplied extra bindings (the MDL driver's RC_eq_NM201).
+    // Merge any caller-supplied extra bindings.
     if (hooks.extraBindings) {
       for (const [key, value] of hooks.extraBindings) bindings.set(key, value);
     }
@@ -265,10 +278,52 @@ export class SdlSessionDriver {
     this.state = state;
   }
 
-  /** Drive one event through the state machine and any synthetic derivatives. */
+  /**
+   * Put the machine in `state` without dispatching an input, forgetting
+   * everything it was holding: saved inputs, queued events and what the quirks
+   * had noted. Used to stop an XID exchange when the link goes down, and to
+   * drop a session whose transport has stopped. Timers are the caller's.
+   * Mirrors the C# `Ax25Session.StopToState`.
+   */
+  stopToState(state: string): void {
+    this.setState(state);
+    this.heldInputs.length = 0;
+    this.pendingEvents.length = 0;
+    this.droppedUa = null;
+    this.connectingUa = null;
+    this.lastFrameZero = null;
+    this.peerCallAnswered = false;
+    this.vaAdvancedSinceT1Expiry = false;
+  }
+
+  /** True while any input is held by a save. */
+  get hasHeldInputs(): boolean {
+    return this.heldInputs.length > 0;
+  }
+
+  /** True while an input named `name` is held by a save. */
+  isHeld(name: string): boolean {
+    return this.heldInputs.some((e) => e.name === name);
+  }
+
+  /**
+   * Drive one event through the state machine and any synthetic derivatives.
+   * An event posted from inside a dispatch (by a signal handler, or by a frame
+   * sink that loops straight back) is queued and runs once the transition in
+   * progress has committed, never in the middle of it. Mirrors the C#
+   * `Ax25Session.PostEvent`.
+   */
   postEvent(event: Ax25Event): void {
     this.pendingEvents.push(event);
-    this.drain();
+    if (this.dispatching) return;
+    this.dispatching = true;
+    try {
+      this.drain();
+    } finally {
+      this.dispatching = false;
+      // Empty unless a dispatch threw; then what was queued behind it goes too.
+      this.pendingEvents.length = 0;
+    }
   }
 
   private drain(): void {
@@ -285,6 +340,15 @@ export class SdlSessionDriver {
   }
 
   private dispatchOne(event: Ax25Event): void {
+    // SDL save (AX.25 2.2 C1.2): an input the current state saves causes nothing
+    // in this state. It joins the held inputs and waits for a state that does not
+    // save it. A save takes precedence over any arm and the unhandled path.
+    // Mirrors the C# Ax25Session.DispatchEvent.
+    if (this.isSavedHere(event)) {
+      this.heldInputs.push(event);
+      return;
+    }
+
     // ax25spec#9 (ax25Spec9AckProgressResetsRc), step 2 of 2: the figures only
     // reset RC on the fully-acked Timer-Recovery checkpoint (…_yes_yes_yes →
     // Connected re-initialises RC), so a sustained transfer that lives in Timer
@@ -319,6 +383,7 @@ export class SdlSessionDriver {
       return;
     }
 
+    let committed = false;
     const droppedUa = this.droppedUa;
     if (droppedUa !== null && this.peerSequenceRestarted(event)) {
       // The peer's sequence starts over: it reset on the SABM(E) this UA
@@ -327,20 +392,61 @@ export class SdlSessionDriver {
       // figure does; the peer resets again on our SABM(E) and both ends start
       // from zero, told.
       this.droppedUa = null;
-      this.dispatchFigure(droppedUa);
+      committed = this.dispatchFigure(droppedUa);
     } else if (droppedUa !== null && this.isInSequenceIFrame(event)) {
       this.droppedUa = null;
     }
 
-    this.dispatchFigure(event);
+    committed = this.dispatchFigure(event) || committed;
+    if (committed) this.releaseHeldInputs();
+  }
+
+  /**
+   * Does the current state save `event`? ax25spec#132: figure C5.2 saves an XID
+   * command received while negotiating; with the quirk on it is answered at once
+   * instead (see {@link findMatchingTransition}), so it is not held.
+   */
+  private isSavedHere(event: Ax25Event): boolean {
+    if (this.answersXidCommandWhileNegotiating(event)) return false;
+    const saves: readonly string[] = this.statePages[this.state]?.saves ?? [];
+    return saves.includes(event.name);
+  }
+
+  private answersXidCommandWhileNegotiating(event: Ax25Event): boolean {
+    return (
+      this.context.quirks.ax25Spec132MdlAnswersXidCommandWhileNegotiating &&
+      event.name === "XID_command_received" &&
+      this.state === "Negotiating"
+    );
+  }
+
+  /**
+   * After a committed transition, consume the held inputs the new state does not
+   * save, in arrival order, through the normal dispatch path; each may enter a
+   * state that releases the next. Inputs the new state still saves keep their
+   * place. Mirrors the C# `Ax25Session.ReleaseHeldInputs`.
+   */
+  private releaseHeldInputs(): void {
+    if (this.releasingHeldInputs) return;
+    this.releasingHeldInputs = true;
+    try {
+      for (;;) {
+        const index = this.heldInputs.findIndex((e) => !this.isSavedHere(e));
+        if (index < 0) return;
+        const [input] = this.heldInputs.splice(index, 1);
+        this.dispatchOne(input!);
+      }
+    } finally {
+      this.releasingHeldInputs = false;
+    }
   }
 
   /**
    * Run `event` through the figure for the current state: find the matching
    * transition, execute it, advance the state and note what the quirks need.
-   * Mirrors the C# `Ax25Session.DispatchFigure`.
+   * Returns whether a transition committed. Mirrors the C# `Ax25Session.DispatchFigure`.
    */
-  private dispatchFigure(event: Ax25Event): void {
+  private dispatchFigure(event: Ax25Event): boolean {
     const page = this.statePages[this.state];
     if (!page) {
       throw new Error(`no SDL page for current state '${this.state}'`);
@@ -351,7 +457,7 @@ export class SdlSessionDriver {
       const rawMatch = this.findMatchingTransition(page, event);
       if (!rawMatch) {
         this.hooks.onUnhandledEvent?.(event, this.state);
-        return;
+        return false;
       }
 
       // figc4.6 DM-no-degrade gap (ax25Spec48DmRejectionDegradesToV20): a DM
@@ -386,15 +492,24 @@ export class SdlSessionDriver {
       const vaBefore = this.context.va;
       const stateBefore = this.state;
       this.applyPreExecutionQuirks(match);
-      executeWithLoops(
-        match.actions,
-        match.loops,
-        this.dispatcher,
-        this.guards,
-        tx,
-        this.state,
-      );
+      // The state advances before the actions run, as in C#: the chain raises the
+      // upward signals callers act on, so a DL-CONNECT confirm must find the
+      // session already Connected. Guards were matched above, and no action reads
+      // the state. An action that throws puts the old state back.
       this.state = this.resolveNextState(match);
+      try {
+        executeWithLoops(
+          match.actions,
+          match.loops,
+          this.dispatcher,
+          this.guards,
+          tx,
+          stateBefore,
+        );
+      } catch (e) {
+        this.state = stateBefore;
+        throw e;
+      }
       this.noteConnectingUa(event, stateBefore);
       this.notePeerCall(event);
       this.noteFrameZero(event, stateBefore);
@@ -410,6 +525,8 @@ export class SdlSessionDriver {
       if (this.context.va !== vaBefore) {
         this.vaAdvancedSinceT1Expiry = true;
       }
+      this.hooks.onTransitionCommitted?.(stateBefore, this.state);
+      return true;
     } finally {
       this.currentTrigger = null;
     }
@@ -630,9 +747,9 @@ export class SdlSessionDriver {
       (event.name === "SABME_received" && (connected || this.state === "AwaitingV22Connection"));
 
     if (answered) {
-      // Only when the answer left the link at zero: figc4.5's V(s) = V(a) arms
-      // (t13 / t14 `_yes`) keep the sequence variables, and re-acknowledging a
-      // retry from there would leave this end's V(r) ahead of a peer at zero.
+      // Only when the answer left the link at zero: re-acknowledging a retry from
+      // anywhere else would leave this end's V(r) ahead of a peer at zero. Every
+      // arm of the 2.3 tables that answers a SABM(E) on an up link does.
       this.peerCallAnswered =
         this.context.vs === 0 && this.context.va === 0 && this.context.vr === 0;
     } else if (SEQUENCE_EVENT_NAMES.has(event.name)) {
@@ -642,7 +759,7 @@ export class SdlSessionDriver {
 
   /**
    * Apply quirks that must take effect *before* a transition's actions run.
-   * Currently just the figc4.6 t14 FRMR-fallback ordering fix
+   * Chiefly the figc4.6 t14 FRMR-fallback ordering fix
    * (`ax25Spec45FrmrFallbackReestablishesV20`).
    *
    * figc4.6's `FRMR received` handler (t14) draws `Establish Data Link`
@@ -659,6 +776,16 @@ export class SdlSessionDriver {
    * the C# `Ax25Session.ApplyPreExecutionQuirks` (m0lte/packet.net #269).
    */
   private applyPreExecutionQuirks(match: TransitionSpec): void {
+    // ax25spec#128: both FRMR arms of figure C5.2 leave Negotiating with TM201
+    // still running. Stop it first.
+    if (
+      this.context.quirks.ax25Spec128MdlFrmrStopsTm201 &&
+      match.from === "Negotiating" &&
+      match.on === "FRMR_response_received"
+    ) {
+      this.scheduler.cancel("TM201");
+    }
+
     if (
       this.context.quirks.ax25Spec45FrmrFallbackReestablishesV20 &&
       this.context.isExtended &&
@@ -765,6 +892,30 @@ export class SdlSessionDriver {
     ) {
       return "AwaitingV22Connection";
     }
+
+    // ax25spec#127: figure C5.2's TM201 retry (retransmit the XID command) is
+    // drawn going to Ready; it stays in Negotiating. Matched on the arm's
+    // content, not its id.
+    if (
+      this.context.quirks.ax25Spec127MdlRetryStaysNegotiating &&
+      match.from === "Negotiating" &&
+      match.on === "TM201_expiry" &&
+      match.next === "Ready" &&
+      match.actions.some((a) => a.verb === "Retransmit XID Command")
+    ) {
+      return "Negotiating";
+    }
+
+    // ax25spec#132: Ready's XID Command arms answer a command received while
+    // negotiating, and the negotiation carries on.
+    if (
+      this.context.quirks.ax25Spec132MdlAnswersXidCommandWhileNegotiating &&
+      this.state === "Negotiating" &&
+      match.from === "Ready" &&
+      match.on === "XID_command_received"
+    ) {
+      return "Negotiating";
+    }
     return match.next;
   }
 
@@ -772,7 +923,11 @@ export class SdlSessionDriver {
     page: StatePage,
     event: Ax25Event,
   ): TransitionSpec | null {
-    for (const t of page.transitions) {
+    // ax25spec#132: an XID command received while negotiating is answered by
+    // Ready's arms (figure C5.1).
+    const from =
+      this.answersXidCommandWhileNegotiating(event) ? (this.statePages["Ready"] ?? page) : page;
+    for (const t of from.transitions) {
       if (t.on !== event.name) continue;
       if (!this.guards.evaluate(t.guard)) continue;
       return t;
@@ -807,7 +962,8 @@ export class SdlSessionDriver {
     // AwaitingV22Connection — figc4.3 t09 buffer-while-connecting) gets popped by
     // the post-dispatch drain and routed into `push_frame_on_queue`, which has no
     // DL_DATA_request trigger to read and throws. Mirrors C# Ax25Session.CanTransmitIFrame
-    // (packet.net#263). Data submitted pre-connect stays buffered until Connected.
+    // (packet.net#263). What the figures queue there (data offered while the data
+    // link re-establishes itself; a Layer 3 dial drops it) waits until Connected.
     if (this.state !== "Connected" && this.state !== "TimerRecovery") return false;
     if (this.context.peerReceiverBusy) return false;
     const m = ctxModulus(this.context);

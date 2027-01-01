@@ -10,7 +10,7 @@
  *
  * The TypeScript parity leg of packet.net's `TransitionCoverageTests`
  * (v2.2 arc V5a — m0lte/packet.net#274; lifted in V5b to full reachable
- * coverage). Of the 250 tracked transitions (the six data-link states plus the
+ * coverage). Of the 258 tracked transitions (the six data-link states plus the
  * management_data_link Ready/Negotiating machine, added to the ledger in V5a via
  * the MDL driver's forwarded transition-fired hook), this measures which the real
  * runtime runs when driven through realistic traffic. The battery runs both mod-8
@@ -19,7 +19,7 @@
  * TimerRecovery receive columns by frame-injection, the establishment/release
  * receive + primitive + error-input columns, XID negotiation, and segmentation
  * over a mod-128 link. As of V5b the battery drives every REACHABLE transition
- * (238/250); the 12 remaining misses are genuinely unreachable through the real
+ * (246/258); the 12 remaining misses are genuinely unreachable through the real
  * runtime — the canTransmitIFrame-gated I-frame-pop variants (packet.net#263),
  * the command-only I-frame's nonexistent I-response columns, and the
  * !T1_running-in-TimerRecovery flow-on branch. They are enumerated at the
@@ -497,11 +497,7 @@ function runBatteryAndCollectFired(): FiredQuery {
     if (h.a.state === "AwaitingConnection") {
       h.injectFrameBytes(h.a, dmTo(h.a, false)); // DM F=0 → stay
       h.injectFrameBytes(h.a, discTo(h.a)); // DISC → stay
-      // figc4.3 t09 — buffer-while-connecting: a DL_DATA_request in
-      // AwaitingConnection buffers the frame on the I-frame queue rather than
-      // sending it (the canTransmitIFrame state gate stops the post-dispatch
-      // drain from popping it pre-connect; it would drain once Connected). This
-      // used to throw before the gate — the TS↔C# parity fix mirroring packet.net#263.
+      // figure C4.2 t09_yes: data offered during a Layer 3 dial is dropped.
       h.a.driver.postEvent({ name: "DL_DATA_request", data: new Uint8Array([0x42]), pid: 0xf0 });
       h.advanceT1(); // T1 → retransmit SABM
       h.injectFrameBytes(h.a, dmTo(h.a, true)); // DM F=1 → Disconnected
@@ -889,13 +885,13 @@ function runBatteryAndCollectFired(): FiredQuery {
   // MDL (management_data_link) machine — Ready / Negotiating. The MDL driver
   // runs its own SdlSessionDriver; the harness forwards its transition-fired
   // hook, so these register on the SAME ledger (Ready/Negotiating don't collide
-  // with the data-link states). Drives every figc5.1/5.2 path the prose-bootstrap
-  // encodes.
+  // with the data-link states). Drives every figure C5.1/C5.2 arm.
   // ──────────────────────────────────────────────────────────────────────────
 
   // 23. Happy-path XID negotiation between two v2.2 stations: the figc4.6 UA path
   // raises MDL-NEGOTIATE Request → XID command/response exchange → both confirm.
-  // Ready t01 (negotiate) + Negotiating t01_yes (F=1 success).
+  // Ready t01 (negotiate) and t02_xid_command_received_yes (the responder) +
+  // Negotiating t04_yes (F=1 success).
   {
     const h = New({ extended: true, srej: true, k: 8 });
     h.connect();
@@ -915,7 +911,7 @@ function runBatteryAndCollectFired(): FiredQuery {
   }
 
   // 25. MDL error D — an XID response without F=1 while Negotiating (stays
-  // Negotiating, TM201 still running). Negotiating t01_xid_response_received_no.
+  // Negotiating, TM201 still running). Negotiating t04_xid_response_received_no.
   {
     const h = New({ extended: true, srej: true, k: 8 });
     h.dropWhen((f) => isXidFromA(h, f));
@@ -931,7 +927,7 @@ function runBatteryAndCollectFired(): FiredQuery {
   }
 
   // 26. MDL v2.0 fallback — a pre-v2.2 peer FRMRs the XID command (figc5.2
-  // t02_frmr_received → full §1436 v2.0 defaults, confirm, → Ready).
+  // t05_frmr_response_received_yes → full §1436 v2.0 defaults, MDL-ERROR E, → Ready).
   {
     const h = New({ extended: true, srej: true, k: 8 });
     h.dropWhen((f) => isXidFromA(h, f));
@@ -945,9 +941,33 @@ function runBatteryAndCollectFired(): FiredQuery {
     collect(h);
   }
 
+  // 26b. A FRMR of some other frame while negotiating: nothing to fall back
+  // from, → Ready (t05_frmr_response_received_no).
+  {
+    const h = New({ extended: true, srej: true, k: 8 });
+    h.dropWhen((f) => isXidFromA(h, f));
+    h.startNegotiation(h.a);
+    h.a.mdl.onFrmrReceived(
+      frmr({ destination: h.a.context.local, source: h.a.context.remote, info: Uint8Array.from([0x00, 0x00, 0x01]) }),
+    );
+    h.settle();
+    collect(h);
+  }
+
+  // 26c. An XID command with P=0: MDL-ERROR A, not answered (Ready
+  // t02_xid_command_received_no).
+  {
+    const h = New({ extended: true, srej: true, k: 8 });
+    h.a.mdl.respondToXidCommand(
+      xid({ destination: h.a.context.local, source: h.a.context.remote, info: encodeXid({ windowSizeRx: 4 }), isCommand: true, pollFinal: false }),
+    );
+    h.settle();
+    collect(h);
+  }
+
   // 27. MDL TM201 retry + NM201 exhaustion (error C): drop every XID command so
-  // no reply comes; TM201 retries (t03_tm201_expiry_no) then gives up at
-  // RC==NM201 (t03_tm201_expiry_yes → MDL-ERROR C, → Ready).
+  // no reply comes; TM201 retries (t02_tm201_expiry_no) then gives up at
+  // AC>NM201 (t02_tm201_expiry_yes → MDL-ERROR C, → Ready).
   {
     const h = New({ extended: true, srej: true, k: 8, n2: 2 });
     h.dropWhen((f) => isXidFromA(h, f));
@@ -1062,7 +1082,7 @@ function runBatteryAndCollectFired(): FiredQuery {
     h.settle();
     return h;
   };
-  { const h = intoAwaitingConnection(); if (h.a.state === "AwaitingConnection") { h.a.driver.postEvent({ name: "DL_DISCONNECT_request" }); h.settle(); } collect(h); } // t01
+  { const h = intoAwaitingConnection(); if (h.a.state === "AwaitingConnection") { h.a.driver.postEvent({ name: "DL_DISCONNECT_request" }); h.settle(); } collect(h); } // saved, no arm
   { const h = intoAwaitingConnection(); if (h.a.state === "AwaitingConnection") h.injectFrameBytes(h.a, uaTo(h.a, false)); collect(h); } // t04_ua_received_no
   { const h = intoAwaitingConnection(); if (h.a.state === "AwaitingConnection") h.inject(h.a, { name: "all_other_primitives__from_lower_layer" }); collect(h); } // t06
   { const h = intoAwaitingConnection(); if (h.a.state === "AwaitingConnection") { h.a.driver.postEvent({ name: "DL_CONNECT_request" }); h.settle(); } collect(h); } // t07
@@ -1164,13 +1184,15 @@ function runBatteryAndCollectFired(): FiredQuery {
 
   // 34. TimerRecovery RR/RNR receive sub-columns (figc4.5 t18/t19) — out-of-window
   // and partial-ack N(R) variants, command vs response, at mod-128 and mod-8.
-  { const h = inTR128(2); h.injectFrameBytes(h.a, rrExt(h.a, 5, false, false)); collect(h); } // t18_rr_received_no_no_no
+  { const h = inTR128(2); h.injectFrameBytes(h.a, rrExt(h.a, 5, false, false)); collect(h); } // t18_rr_received_no_no_no_yes (mod-128 → AwaitingV22Connection)
+  { const h = inTR8(2); h.injectFrameBytes(h.a, rr({ destination: h.a.context.local, source: h.a.context.remote, nr: 5, isCommand: false, pollFinal: false })); collect(h); } // t18_rr_received_no_no_no_no (mod-8 → AwaitingConnection)
   { const h = inTR128(2); h.injectFrameBytes(h.a, rrExt(h.a, 5, false, true)); collect(h); } // t18_rr_received_yes_no_yes (mod-128, N(R) oow, F=1)
   { const h = inTR128(2); h.injectFrameBytes(h.a, rrExt(h.a, 5, true, true)); collect(h); } // t18_rr_received_no_yes_no_yes (mod-128, command P=1, N(R) oow)
   { const h = inTR8(2); h.injectFrameBytes(h.a, rr({ destination: h.a.context.local, source: h.a.context.remote, nr: 7, isCommand: false, pollFinal: true })); collect(h); } // t18_rr_received_yes_no_no (mod-8)
   { const h = inTR8(2); h.injectFrameBytes(h.a, rr({ destination: h.a.context.local, source: h.a.context.remote, nr: 7, isCommand: true, pollFinal: true })); collect(h); } // t18_rr_received_no_yes_no_no (mod-8)
   { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 1, false, false)); collect(h); } // t19_rnr_received_no_no_yes (in-window response)
-  { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 5, false, false)); collect(h); } // t19_rnr_received_no_no_no (out-of-window response)
+  { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 5, false, false)); collect(h); } // t19_rnr_received_no_no_no_yes (out-of-window response, mod-128)
+  { const h = inTR8(2); h.injectFrameBytes(h.a, rnr({ destination: h.a.context.local, source: h.a.context.remote, nr: 5, isCommand: false, pollFinal: false })); collect(h); } // t19_rnr_received_no_no_no_no (mod-8)
   { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 5, false, true)); collect(h); } // t19_rnr_received_yes_no_yes (mod-128, F=1, N(R) oow)
   { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 1, false, true)); collect(h); } // t19_rnr_received_yes_yes_no (F=1, N(R) in window, != V(s))
   { const h = inTR128(2); h.injectFrameBytes(h.a, rnrExt(h.a, 5, true, true)); collect(h); } // t19_rnr_received_no_yes_no_yes (mod-128, command P=1, N(R) oow)
@@ -1191,6 +1213,9 @@ function runBatteryAndCollectFired(): FiredQuery {
   { const h = inTR128(1); h.a.driver.postEvent({ name: "DL_FLOW_OFF_request" }); h.settle(); h.injectFrameBytes(h.a, iExt(h.a, 0, 0, 0x26, false)); collect(h); } // t22_i_received_yes_yes_yes_yes_no (own busy, P=0)
   { const h = inTR128(1); h.a.context.rejectException = true; h.injectFrameBytes(h.a, iExt(h.a, 0, 3, 0x27, true)); collect(h); } // t22_i_received_yes_yes_yes_no_no_yes_yes (reject exc, P=1)
   { const h = inTR128(1); h.a.context.rejectException = true; h.injectFrameBytes(h.a, iExt(h.a, 0, 3, 0x28, false)); collect(h); } // t22_i_received_yes_yes_yes_no_no_yes_no (reject exc, P=0)
+  { const h = inTR128(1); h.injectFrameBytes(h.a, iExt(h.a, 0, 20, 0x2b, true)); collect(h); } // t22_i_received_yes_yes_yes_no_no_no_yes (outside the receive window, P=1)
+  { const h = New({ extended: true, k: 8 }); h.connect(); h.injectFrameBytes(h.a, iExt(h.a, 0, 20, 0x2c, true)); collect(h); } // t26_i_received_yes_yes_yes_no_no_no_yes (Connected, the same)
+  { const h = New({ extended: true, k: 8 }); h.connect(); h.a.context.rejectException = true; h.injectFrameBytes(h.a, iExt(h.a, 0, 3, 0x2d, false)); collect(h); } // t26_i_received_yes_yes_yes_no_no_yes_yes_no (reject exc, P=0)
   { const h = inTR128(1, true); h.injectFrameBytes(h.a, iExt(h.a, 0, 1, 0x29, false)); collect(h); } // t22_i_received_yes_yes_yes_no_no_no_yes_no_no (SREJ first gap)
   { const h = inTR128(1, true); h.a.context.srejExceptionCount = 1; h.injectFrameBytes(h.a, iExt(h.a, 0, 2, 0x2a, false)); collect(h); } // t22_i_received_yes_yes_yes_no_no_no_yes_yes (SREJ subsequent gap)
   { const h = inTR128(1); const big = new Uint8Array(h.a.context.n1 + 8); h.injectFrameBytes(h.a, iFrame({ destination: h.a.context.local, source: h.a.context.remote, nr: 0, ns: 0, info: big, pollBit: false, extended: true })); collect(h); } // t22_i_received_yes_no (over-N1)
@@ -1278,7 +1303,7 @@ describe("v2.2 arc V5b — behavioural transition-coverage ledger", () => {
     // ── Assert: each reachable state is behaviourally exercised (a curated,
     // robust must-hit — confirmed-fired ids the battery is built to drive). As of
     // v2.2 arc V5b the battery drives every REACHABLE transition across all six
-    // data-link states plus the MDL machine (238/250). The 12 remaining misses
+    // data-link states plus the MDL machine (246/258). The 12 remaining misses
     // are GENUINELY unreachable through the real runtime, in three classes:
     //
     //   1. I_frame_pops_off_queue variants the canTransmitIFrame gate suppresses
@@ -1357,9 +1382,10 @@ describe("v2.2 arc V5b — behavioural transition-coverage ledger", () => {
       ["TimerRecovery", "t21_t1_expiry_yes_yes_no"], // V5b: empty-window N2 give-up (no peer busy)
       // MDL (management_data_link) — XID negotiation FSM, on the ledger via V5a.
       ["Ready", "t01_mdl_negotiate_request"], // XID command sent on a v2.2 connect
-      ["Negotiating", "t01_xid_response_received_yes"], // negotiation completes (F=1)
-      ["Negotiating", "t02_frmr_received"], // pre-v2.2 peer FRMRs → v2.0 fallback
-      ["Negotiating", "t03_tm201_expiry_yes"], // NM201 retry limit → MDL-ERROR C
+      ["Negotiating", "t04_xid_response_received_yes"], // negotiation completes (F=1)
+      ["Negotiating", "t05_frmr_response_received_yes"], // pre-v2.2 peer FRMRs the XID → v2.0 fallback, MDL-ERROR E
+      ["Negotiating", "t05_frmr_response_received_no"], // FRMR of something else → Ready, no fallback
+      ["Negotiating", "t02_tm201_expiry_yes"], // NM201 retry limit → MDL-ERROR C
     ];
     const missingMustHit = mustHit.filter(([state, id]) => !fired(state, id));
     expect(
@@ -1375,12 +1401,16 @@ describe("v2.2 arc V5b — behavioural transition-coverage ledger", () => {
     // 6→17, AwaitingConnection 9→23, AwaitingV22Connection 20→23, Connected
     // 39→63, AwaitingRelease 6→20, TimerRecovery 38→85; Ready/Negotiating already
     // full). The remaining 12 misses are GENUINELY unreachable through the runtime
-    // (see the report log + the curated list below). If this drops, a scenario
-    // regressed or a path stopped being reached.
+    // (see the report log + the curated list above). Then 246/258 with the 2.3
+    // tables (ax25sdl 0.14.0), the same as the C# battery: Timer Recovery's bare
+    // RR and RNR N(R)-error arms split on the version, Awaiting Connection's
+    // DL-DISCONNECT arm became a save, and the MDL gained the XID Command arms and
+    // split its FRMR arm. If this drops, a scenario regressed or a path stopped
+    // being reached.
     expect(
       hit,
       `the scenario battery should behaviourally exercise a substantial share of the ${total} transitions; ` +
         "if this drops, a scenario regressed or a path stopped being reached",
-    ).toBeGreaterThanOrEqual(238);
+    ).toBeGreaterThanOrEqual(246);
   });
 });

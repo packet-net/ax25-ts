@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+The session machine and the XID negotiation run the AX.25 2.3 tables (`ax25sdl` 0.14.0), as the C# reference has since packet-net/packet.net#1012.
+
+### Changed
+
+- **`ax25sdl` is now `^0.14.0`** (was `^0.12.0`) ([#104](https://github.com/packet-net/ax25-ts/issues/104)). What the 2.3 figures change on air:
+  - **Data offered before a dial is confirmed is dropped**, where the 2.2 figure queued it. This affects only callers who post `DL_DATA_request` events themselves: `write()` already refused unless the session was Connected, and data posted from a connect-confirm or session-accepted handler is sent. Data offered while the link is re-establishing itself is still queued.
+  - In Timer Recovery, an RR or RNR whose N(R) is out of range takes the session to the awaiting state for its version, where it used to stay in Timer Recovery after sending its SABM(E).
+  - A SABM(E) received in Timer Recovery with nothing outstanding stops T1 and T3 and returns the sequence variables to zero.
+- **A disconnect asked for while dialling is no longer lost** ([#102](https://github.com/packet-net/ax25-ts/issues/102)). The figures save it: it is held, and acted on when the dial settles. A dial that succeeds sends DISC straight away, and one that fails confirms the disconnect, so `disconnect()` resolves either way.
+- **`Ax25Listener.connect()` waits for an earlier link to the same peer to settle** - while it holds such a disconnect, or is waiting for the answer to its DISC - then dials afresh. Before, it could be handed a link about to go down, or take the earlier link's release for its own refusal.
+- **XID negotiation follows figures C5.1 and C5.2**, including the answering side, which was hand-written. An XID command with P=0 raises MDL-ERROR (A) and is not answered (packethacking/ax25spec#129). A FRMR of our XID command still installs the version 2.0 defaults, but raises MDL-ERROR (E) in place of the confirm. A FRMR of anything else goes to the data link, even during a negotiation.
+- **An XID exchange stops when its link goes down** ([#103](https://github.com/packet-net/ax25-ts/issues/103)), and when the listener stops or drops the session. TM201 used to go on sending XID commands to a peer already left.
+- **Signals are raised with the session already in its new state, and an event posted from a handler runs after the transition that raised it**, as in the C# reference. `write()` therefore works from a `DL_CONNECT_confirm` or `onSessionAccepted` handler, where it used to throw.
+
+### Added
+
+- **Four session quirks for open defects in the XID figures**, all on by default and off in `strictlyFaithfulSessionQuirks`: `ax25Spec126MdlRetryCountIsOneCounter`, `ax25Spec127MdlRetryStaysNegotiating`, `ax25Spec128MdlFrmrStopsTm201` and `ax25Spec132MdlAnswersXidCommandWhileNegotiating`.
+- `Ax25ManagementDataLink.stop()` and `offMdlSignal()`.
+
+### Removed
+
+- **`ax25Spec47TimerRecoveryDrainAdvancesVR`** - **breaking** for anyone who set it explicitly. The tables now carry the fix (packethacking/ax25spec#47).
+
 ## [0.23.0] - 2026-09-29
 
 Parity with the C# reference at packet.net **lib-v0.51.0** (packet-net/packet.net#883): the crossed-dial quirks named after their ax25spec issues, with the reference in code.

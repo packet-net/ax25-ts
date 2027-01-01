@@ -258,9 +258,9 @@ describe("property: finite loss burst recovers (delivered == sent, in order)", (
 // stored-frame drain loop with `V(r) := V(r) - 1` where figc4.4 (Connected) uses
 // `V(r) := V(r) + 1`. The decrement left V(R) under-advanced through the drain, so
 // a station recovering an SREJ gap while in Timer Recovery re-delivered the peer's
-// next genuine retransmit and the link failed to converge. Fixed by the default-on
-// `ax25Spec47TimerRecoveryDrainAdvancesVR` quirk (packethacking/ax25spec#47,
-// m0lte/packet.net#286), which rewrites the drain verb to advance V(R). These were
+// next genuine retransmit and the link failed to converge. Fixed in the 2.3 tables
+// themselves (packethacking/ax25spec#47, ax25sdl 0.14.0); until then a quirk
+// rewrote the verb. These were
 // previously pinned (red-when-fixed) in
 // `srej-recovery-duplicate-delivery.known-failure.test.ts`; that file is removed
 // and its cases folded here, now passing. Mirrors the C#
@@ -269,7 +269,7 @@ describe("property: simultaneous bidirectional SREJ recovery (figc4.5 drain fix)
   // R1 minimal repro, the exact ax25-ts case-1 shape: mod-8 SREJ, k=4, A submits
   // one payload while B submits two, finite LCG(1) drop budget 3. Before the fix A
   // delivered B's two-frame stream twice ([0x80,0x81,0x80,0x81]) and the link never
-  // reconverged; with the figc4.5-drain quirk on (default) each stream is delivered
+  // reconverged; with the figure fixed each stream is delivered
   // exactly once and the link converges. (Reproduced identically on the C#
   // reference post-#285 — a shared defect, fixed in both runtimes.) Mirrors the C#
   // `Bidirectional_mod8_srej_lowN_delivers_each_stream_once`.
@@ -287,35 +287,6 @@ describe("property: simultaneous bidirectional SREJ recovery (figc4.5 drain fix)
     expect(deliveredStream(h.a)).toEqual([0x80, 0x81]);
     expect(deliveredStream(h.b)).toEqual([0x01]);
     h.assertConverged();
-  });
-
-  // Quirk-isolation tripwire: with ONLY ax25Spec47TimerRecoveryDrainAdvancesVR off
-  // (every other correction still on), the same scenario reproduces the figc4.5
-  // drain defect exactly — A delivers B's stream twice and the link does not
-  // converge. This proves the figc4.5 decrement is the SOLE cause of R1 (not some
-  // other quirk) and that the default-on quirk is what closes it. If this stops
-  // reproducing, the figure has likely been corrected upstream and the quirk can be
-  // retired. Mirrors the C#
-  // `Bidirectional_mod8_srej_lowN_reproduces_defect_with_only_spec47_off`.
-  it("R1 isolation: with only ax25Spec47 off, the figc4.5 drain defect reproduces ([0x80,0x81,0x80,0x81], no convergence)", () => {
-    const quirks = {
-      ...defaultSessionQuirks,
-      ax25Spec47TimerRecoveryDrainAdvancesVR: false,
-    };
-    const h = TwoStationHarness.build({ srej: true, k: 4, extended: false, n2: 80, quirks });
-    h.connect();
-    h.checkAfterEachStep = false;
-    h.dropWhen(finiteDrops(1, 3));
-
-    h.submit(h.a, 0x01);
-    h.submit(h.b, 0x80);
-    h.submit(h.b, 0x81);
-    h.recoverUntilConverged(160);
-
-    // The faithful-decrement defect: B's two payloads delivered to A twice, and the
-    // link never reconverges (V(R) was left under-advanced).
-    expect(deliveredStream(h.a)).toEqual([0x80, 0x81, 0x80, 0x81]);
-    expect(h.converged()).toBe(false);
   });
 
   // Generative sweep of the simultaneous-bidirectional low-n SREJ regime (the
@@ -539,8 +510,8 @@ describe("property: mod-8 SREJ wrapping burst recovers (the ring-wrap data-integ
   // SREJ simultaneous-bidirectional ring-wrap residual that #285 left open (a rare
   // subset that tipped into the unguarded go-back-N `Invoke_Retransmission` path
   // where the C# reference stays in selective replay) is now closed by the figc4.5
-  // Timer-Recovery drain fix (`ax25Spec47TimerRecoveryDrainAdvancesVR`,
-  // packethacking/ax25spec#47, m0lte/packet.net#286): with V(R) advancing correctly
+  // Timer-Recovery drain fix (packethacking/ax25spec#47,
+  // m0lte/packet.net#286): with V(R) advancing correctly
   // through the stored-frame drain, the receiver no longer spuriously SREJs and the
   // sender no longer tips into go-back-N (verified 0 failures over a dense
   // 50 000-case SREJ ring-wrap sweep, both modulos, budgets 0..4). The seeds the
