@@ -345,3 +345,64 @@ it("Ax25Session: two disconnects from one handler send one DISC and both resolve
   expect(kinds(transport).filter((k) => k !== "RR")).toEqual(["SABM", "DISC"]);
   await stack.stop();
 });
+
+it("Ax25Session: a disconnect lost to a throwing handler can be asked for again", async () => {
+  vi.useFakeTimers();
+  const transport = new LoopbackTransport();
+  const stack = new Ax25Stack(transport);
+  await stack.start();
+  const dial = stack.connect({ from: Local, to: Peer });
+  transport.injectInbound(uaFrame());
+  const session = await dial;
+  let lost: Promise<void> | undefined;
+  session.onData(() => {
+    lost = session.disconnect();
+    throw new Error("handler");
+  });
+  try {
+    transport.injectInbound(iFrame({ ...toUs, nr: 0, ns: 0, info: Uint8Array.from([1]) }));
+  } catch {
+    // whether the stack contains it is not what this test is about
+  }
+  expect(kinds(transport)).not.toContain("DISC");
+  const again = session.disconnect();
+  expect(kinds(transport).filter((k) => k === "DISC")).toHaveLength(1);
+  transport.injectInbound(uaFrame());
+  await Promise.all([lost, again]);
+  await stack.stop();
+});
+
+it("disconnects every link of a reused session when the peer answers synchronously", async () => {
+  const { transport, listener, session } = await started();
+  const send = transport.send.bind(transport);
+  transport.send = (bytes) => {
+    const sent = send(bytes);
+    const kind = classify(transport.decodedSent(transport.sentFrames.count - 1));
+    if (kind === "DISC") transport.injectInbound(uaFrame());
+    return sent;
+  };
+  for (let i = 0; i < 2; i++) {
+    transport.injectInbound(sabm(toUs));
+    expect(session().state).toBe("Connected");
+    await session().disconnect();
+    expect(session().state).toBe("Disconnected");
+  }
+  expect(kinds(transport)).toEqual(["UA", "DISC", "UA", "DISC"]);
+  await listener.dispose();
+});
+
+it("a disconnect whose send threw can be asked for again", async () => {
+  const { transport, listener, session } = await started();
+  transport.injectInbound(sabm(toUs));
+  const send = transport.send;
+  transport.send = () => {
+    throw new Error("port gone");
+  };
+  await expect(session().disconnect()).rejects.toThrow("port gone");
+  transport.send = send;
+  const down = session().disconnect();
+  transport.injectInbound(uaFrame());
+  await down;
+  expect(kinds(transport)).toEqual(["UA", "DISC"]);
+  await listener.dispose();
+});

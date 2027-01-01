@@ -187,7 +187,6 @@ export class Ax25ListenerSession {
   readonly context: Ax25SessionContext;
   private readonly driver: SdlSessionDriver;
   private readonly signalListeners = new Set<(signal: DataLinkSignal) => void>();
-  private disconnecting: Promise<void> | null = null;
 
   /** @internal — constructed only by Ax25Listener. */
   constructor(driver: SdlSessionDriver) {
@@ -305,21 +304,18 @@ export class Ax25ListenerSession {
    */
   async disconnect(): Promise<void> {
     if (this.state === "Disconnected") return;
-    if (this.disconnecting !== null && this.state !== "AwaitingRelease") {
-      return this.disconnecting;
-    }
-    this.disconnecting = new Promise<void>((resolve) => {
+    return new Promise<void>((resolve) => {
       const cb = (sig: DataLinkSignal): void => {
         if (sig.type === "DL_DISCONNECT_confirm" || sig.type === "DL_DISCONNECT_indication") {
           this.offDataLinkSignal(cb);
-          this.disconnecting = null;
           resolve();
         }
       };
       this.onDataLinkSignal(cb);
-      this.postEvent({ name: "DL_DISCONNECT_request" });
+      if (!this.driver.isWaiting("DL_DISCONNECT_request")) {
+        this.postEvent({ name: "DL_DISCONNECT_request" });
+      }
     });
-    return this.disconnecting;
   }
 }
 

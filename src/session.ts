@@ -173,21 +173,19 @@ export class Ax25Session {
     if (this.driver.currentState === "Disconnected") return;
     // Already asked for, whether the DISC is out, is queued behind the handler
     // that is running, or is held until the link settles: join that request.
-    if (this.disconnectResolver !== null || this.driver.currentState === "AwaitingRelease") {
-      return new Promise<void>((resolve) => {
-        const prev = this.disconnectResolver;
-        this.disconnectResolver = {
-          resolve: () => {
-            prev?.resolve();
-            resolve();
-          },
-        };
-      });
-    }
+    const asked =
+      this.driver.currentState === "AwaitingRelease" ||
+      this.driver.isWaiting("DL_DISCONNECT_request");
+    const prev = this.disconnectResolver;
     const p = new Promise<void>((resolve) => {
-      this.disconnectResolver = { resolve };
+      this.disconnectResolver = {
+        resolve: () => {
+          prev?.resolve();
+          resolve();
+        },
+      };
     });
-    this.driver.postEvent({ name: "DL_DISCONNECT_request" });
+    if (!asked) this.driver.postEvent({ name: "DL_DISCONNECT_request" });
     return p;
   }
 

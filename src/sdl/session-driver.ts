@@ -310,6 +310,11 @@ export class SdlSessionDriver {
     return this.heldInputs.some((e) => e.name === name);
   }
 
+  /** True while an input named `name` is held, or queued behind a running dispatch. */
+  isWaiting(name: string): boolean {
+    return this.isHeld(name) || this.pendingEvents.some((e) => e.name === name);
+  }
+
   /**
    * Drive one event through the state machine and any synthetic derivatives.
    * An event posted from inside a dispatch (by a signal handler, or by a frame
