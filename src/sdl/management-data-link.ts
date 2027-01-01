@@ -3,6 +3,7 @@ import {
   CLASSES_OF_PROCEDURES_FULL_DUPLEX,
   CLASSES_OF_PROCEDURES_HALF_DUPLEX,
   encodeXid,
+  HDLC_OPTIONAL_FUNCTIONS_DEFAULT,
   octetsToBits,
   type RejectMode,
   tryParseXid,
@@ -74,6 +75,8 @@ export class Ax25ManagementDataLink {
   private commandBeingBuilt: XidParameters = {};
   /** What the last XID command offered: the response is merged against this. */
   private sentOffer: XidParameters = {};
+  /** Was the link mod-128 when that command was sent? */
+  private sentWhileExtended = false;
   /** The last XID command sent, for `Retransmit XID Command`. */
   private lastCommand: Ax25Frame | null = null;
   /** Our offer, fixed when the first Response box of a received command runs. */
@@ -326,6 +329,7 @@ export class Ax25ManagementDataLink {
   /** `XID Command`: P is the pending bit, which `P := 1` has just set. */
   private onXidCommand(tx: TransitionContext): void {
     this.sentOffer = this.commandBeingBuilt;
+    this.sentWhileExtended = this.linkContext.isExtended;
     this.lastCommand = buildXid({
       destination: this.mdlContext.remote,
       source: this.mdlContext.local,
@@ -336,8 +340,21 @@ export class Ax25ManagementDataLink {
     this.sendFrame(this.lastCommand);
   }
 
-  /** A `Complete … Negotiation` box: what we sent against what came back. */
+  /**
+   * A `Complete … Negotiation` box: what we sent against what came back. If the
+   * peer has reset the link to mod-8 since (its SABM crossing our command), its
+   * answer cannot put the running link back to mod-128.
+   */
   private onComplete(parameter: XidParameter, tx: TransitionContext): void {
+    if (parameter === FIRST_PARAMETER && this.sentWhileExtended && !this.linkContext.isExtended) {
+      this.sentOffer = {
+        ...this.sentOffer,
+        hdlcOptionalFunctions: {
+          ...(this.sentOffer.hdlcOptionalFunctions ?? HDLC_OPTIONAL_FUNCTIONS_DEFAULT),
+          modulo128: false,
+        },
+      };
+    }
     applyNegotiatedParameter(
       parameter,
       this.linkContext,

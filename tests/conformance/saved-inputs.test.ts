@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Ax25Frame, classify, frmr, ua } from "../../src/frame.js";
+import { type Ax25Frame, classify, dm as buildDm, frmr, ua } from "../../src/frame.js";
 import { type Endpoint, TwoStationHarness } from "./two-station-harness.js";
 
 /**
@@ -124,12 +124,56 @@ describe("data and the connect confirm", () => {
   );
 });
 
-it("an action that throws puts the state back", () => {
-  const h = build(false);
-  h.connect();
-  // A UI command with no payload throws part-way through its arm.
-  expect(() => h.a.driver.postEvent({ name: "DL_UNIT_DATA_request" })).toThrow();
-  expect(h.a.state).toBe("Connected");
-  h.submit(h.a, 0x01);
-  expect(h.b.delivered).toHaveLength(1);
+describe("the order a dispatch runs in", () => {
+  /** Run `onSignal` from inside A's dispatch each time `type` is raised. */
+  function onSignal(h: TwoStationHarness, type: string, run: () => void): void {
+    const emit = h.a.signals.push.bind(h.a.signals);
+    h.a.signals.push = (...sigs) => {
+      const n = emit(...sigs);
+      if (sigs.some((s) => s.type === type)) run();
+      return n;
+    };
+  }
+
+  it("an event posted from a handler waits for the transition to finish", () => {
+    const h = build(false);
+    h.connect();
+    const states: string[] = [];
+    onSignal(h, "DL_DATA_indication", () => {
+      h.a.driver.postEvent({ name: "DL_DISCONNECT_request" });
+      states.push(h.a.state);
+    });
+    h.submit(h.b, 0x01);
+    expect(states).toEqual(["Connected"]);
+    expect(h.a.state).toBe("Disconnected");
+  });
+
+  it("data posted ahead of a disconnect goes out ahead of the DISC", () => {
+    const h = build(false);
+    h.connect();
+    onSignal(h, "DL_DATA_indication", () => {
+      h.a.driver.postEvent({ name: "DL_DATA_request", data: Uint8Array.from([0x99]), pid: 0xf0 });
+      h.a.driver.postEvent({ name: "DL_DISCONNECT_request" });
+    });
+    h.submit(h.b, 0x01);
+    expect(kinds(h, h.a).filter((k) => k === "I" || k === "DISC")).toEqual(["I", "DISC"]);
+    expect(h.b.delivered.map((d) => [...d])).toEqual([[0x99]]);
+  });
+
+  it("a throw puts the state back and forgets what was queued behind it", () => {
+    const h = build(false);
+    h.connect();
+    let armed = true;
+    onSignal(h, "DL_DISCONNECT_indication", () => {
+      if (!armed) return;
+      armed = false;
+      h.a.driver.postEvent({ name: "DL_DATA_request", data: Uint8Array.from([0x01]), pid: 0xf0 });
+      throw new Error("handler");
+    });
+    const dm = { destination: h.a.context.local, source: h.a.context.remote, finalBit: true };
+    expect(() => h.a.driver.postEvent({ name: "DM_received", frame: buildDm(dm) })).toThrow("handler");
+    expect(h.a.state).toBe("Connected");
+    h.a.driver.postEvent({ name: "DL_FLOW_ON_request" });
+    expect(kinds(h, h.a)).not.toContain("I");
+  });
 });

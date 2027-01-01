@@ -7,8 +7,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Callsign } from "../src/callsign.js";
-import { type Ax25Frame, classify, frmr, isCommand, sabme, ua, xid } from "../src/frame.js";
+import { type Ax25Frame, classify, frmr, iFrame, isCommand, sabm, sabme, ua, xid } from "../src/frame.js";
 import { Ax25Listener, type Ax25ListenerOptions, type Ax25ListenerSession } from "../src/listener.js";
+import { Ax25Stack } from "../src/session.js";
 import { encodeXid } from "../src/xid.js";
 import { LoopbackTransport } from "./listener-test-support.js";
 
@@ -111,7 +112,7 @@ describe("a dial while an earlier one is settling", () => {
     void listener.connect(Peer, false).catch(() => {});
     void session().disconnect();
     const second = listener.connect(Peer, false);
-    const outcome = expect(second).rejects.toThrow(/session was dropped/);
+    const outcome = expect(second).rejects.toThrow(/aborted/);
     await listener.dispose();
     await outcome;
   });
@@ -120,7 +121,7 @@ describe("a dial while an earlier one is settling", () => {
     const { listener, session } = await started({ maxCachedPeers: 1 });
     void listener.connect(Peer, false).catch(() => {});
     void session().disconnect();
-    const outcome = expect(listener.connect(Peer, false)).rejects.toThrow(/session was dropped/);
+    const outcome = expect(listener.connect(Peer, false)).rejects.toThrow(/aborted/);
     void listener.connect("G0AAA", false).catch(() => {});
     await outcome;
     await listener.dispose();
@@ -131,10 +132,59 @@ describe("a dial while an earlier one is settling", () => {
     void listener.connect(Peer, false).catch(() => {});
     void session().disconnect();
     await listener.stop(); // timers off: the first dial will never settle
-    (listener as unknown as { startedFlag: boolean }).startedFlag = true;
-    const outcome = expect(listener.connect(Peer, false)).rejects.toThrow(/waiting for an earlier link to settle/);
-    await vi.advanceTimersByTimeAsync(4 * (2 * T1 + 125 * 3) + 10);
+    await listener.start();
+    await vi.advanceTimersByTimeAsync(10 * T1); // the first dial's own budget
+    let outcome = "waiting";
+    void listener.connect(Peer, false).catch((e: Error) => {
+      outcome = e.message;
+    });
+    const budget = 4 * (2 * T1 + 125 * 3); // (N2 + 1) x (2 x T1V + 125 x N2)
+    await vi.advanceTimersByTimeAsync(budget - 10);
+    expect(outcome).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(20);
+    expect(outcome).toMatch(/waiting for an earlier link to settle/);
+    await listener.dispose();
+  });
+
+  it("fails promptly when the listener is stopped, leaving no timer", async () => {
+    const { listener, session } = await started();
+    const first = expect(listener.connect(Peer, false)).rejects.toThrow();
+    void session().disconnect();
+    const outcome = expect(listener.connect(Peer, false)).rejects.toThrow(/aborted/);
+    await listener.stop();
     await outcome;
+    await vi.advanceTimersByTimeAsync(4 * T1); // the first dial's budget
+    await first;
+    expect(vi.getTimerCount()).toBe(0);
+    await listener.dispose();
+  });
+
+  it("asked to disconnect twice, sends one DISC and resolves both", async () => {
+    const { transport, listener, session } = await started();
+    const dial = listener.connect(Peer, false);
+    const both = Promise.all([session().disconnect(), session().disconnect()]);
+    transport.injectInbound(uaFrame());
+    await dial;
+    transport.injectInbound(uaFrame());
+    await both;
+    expect(kinds(transport)).toEqual(["SABM", "DISC"]);
+    await listener.dispose();
+  });
+
+  it("redialling from onDisconnected gets its own outcome", async () => {
+    const { transport, listener, session } = await started();
+    const dial = listener.connect(Peer, false);
+    transport.injectInbound(uaFrame());
+    await dial;
+    let redial: Promise<Ax25ListenerSession> | undefined;
+    session().onDisconnected(() => {
+      redial ??= listener.connect(Peer, false);
+    });
+    void session().disconnect();
+    transport.injectInbound(uaFrame());
+    expect(kinds(transport)).toEqual(["SABM", "DISC", "SABM"]);
+    transport.injectInbound(uaFrame());
+    expect((await redial!).state).toBe("Connected");
     await listener.dispose();
   });
 });
@@ -204,6 +254,38 @@ describe("the XID exchange and the link", () => {
     await listener.dispose();
   });
 
+  it("a P=0 XID command from a stranger does not leave SREJ on for its call", async () => {
+    const { transport, listener, session } = await started();
+    transport.injectInbound(
+      xid({ ...toUs, info: encodeXid({ windowSizeRx: 4 }), isCommand: true, pollFinal: false }),
+    );
+    transport.injectInbound(sabm({ ...toUs }));
+    expect(session().state).toBe("Connected");
+    expect(session().context).toMatchObject({ srejEnabled: false, implicitReject: true });
+    await listener.dispose();
+  });
+
+  it("disposing during a pre-connect probe sends no SABM", async () => {
+    const { transport, listener } = await started({ preConnectXidNegotiatesSrej: true });
+    const outcome = expect(listener.connect(Peer, false)).rejects.toThrow(/aborted/);
+    await listener.dispose();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await outcome;
+    expect(kinds(transport)).toEqual(["XID"]);
+  });
+
+  it("a listener stopped mid-probe can probe again once restarted", async () => {
+    const { transport, listener } = await started({ preConnectXidNegotiatesSrej: true });
+    const first = expect(listener.connect(Peer, false)).rejects.toThrow(/aborted/);
+    await listener.stop();
+    await vi.advanceTimersByTimeAsync(50);
+    await first;
+    await listener.start();
+    void listener.connect(Peer, false).catch(() => {});
+    expect(kinds(transport)).toEqual(["XID", "XID"]);
+    await listener.dispose();
+  });
+
   it("a second pre-connect probe joins the one already running", async () => {
     const { transport, listener } = await started({ preConnectXidNegotiatesSrej: true });
     const first = listener.connect(Peer, false);
@@ -231,4 +313,35 @@ it("write() and sendData() from the connect confirm are sent once the link is up
   expect(session().state).toBe("Connected");
   expect(kinds(transport)).toEqual(["SABM", "I", "I"]);
   await listener.dispose();
+});
+
+it("a reply and a disconnect from a data handler both go out, in order", async () => {
+  const { transport, listener, session } = await started();
+  transport.injectInbound(sabm(toUs));
+  session().onData(() => {
+    void session().write(Uint8Array.from([0x37, 0x33]));
+    void session().disconnect();
+  });
+  transport.injectInbound(iFrame({ ...toUs, nr: 0, ns: 0, info: Uint8Array.from([1]) }));
+  expect(kinds(transport).filter((k) => k !== "RR")).toEqual(["UA", "I", "DISC"]);
+  await listener.dispose();
+});
+
+it("Ax25Session: two disconnects from one handler send one DISC and both resolve", async () => {
+  vi.useFakeTimers();
+  const transport = new LoopbackTransport();
+  const stack = new Ax25Stack(transport);
+  await stack.start();
+  const dial = stack.connect({ from: Local, to: Peer });
+  transport.injectInbound(uaFrame());
+  const session = await dial;
+  let both: Promise<unknown> | undefined;
+  session.onData(() => {
+    both = Promise.all([session.disconnect(), session.disconnect()]);
+  });
+  transport.injectInbound(iFrame({ ...toUs, nr: 0, ns: 0, info: Uint8Array.from([1]) }));
+  transport.injectInbound(uaFrame());
+  await both;
+  expect(kinds(transport).filter((k) => k !== "RR")).toEqual(["SABM", "DISC"]);
+  await stack.stop();
 });

@@ -187,6 +187,7 @@ export class Ax25ListenerSession {
   readonly context: Ax25SessionContext;
   private readonly driver: SdlSessionDriver;
   private readonly signalListeners = new Set<(signal: DataLinkSignal) => void>();
+  private disconnecting: Promise<void> | null = null;
 
   /** @internal — constructed only by Ax25Listener. */
   constructor(driver: SdlSessionDriver) {
@@ -216,7 +217,10 @@ export class Ax25ListenerSession {
 
   /** @internal — called by the listener's dispatcher shim. */
   _raiseDataLinkSignal(signal: DataLinkSignal): void {
-    for (const cb of this.signalListeners) {
+    // A copy, so a handler that dials again does not hear the signal it is
+    // handling as the outcome of its new dial.
+    for (const cb of [...this.signalListeners]) {
+      if (!this.signalListeners.has(cb)) continue;
       try {
         cb(signal);
       } catch (err) {
@@ -295,20 +299,27 @@ export class Ax25ListenerSession {
   /**
    * Initiate disconnect. Resolves on the next DL_DISCONNECT_confirm or
    * DL_DISCONNECT_indication. If the session is already Disconnected,
-   * resolves immediately. Mirrors {@link Ax25Session.disconnect}.
+   * resolves immediately. Asked for while dialling, it is acted on once the
+   * dial settles; asking again before then joins the first request. Mirrors
+   * {@link Ax25Session.disconnect}.
    */
   async disconnect(): Promise<void> {
     if (this.state === "Disconnected") return;
-    return new Promise<void>((resolve) => {
+    if (this.disconnecting !== null && this.state !== "AwaitingRelease") {
+      return this.disconnecting;
+    }
+    this.disconnecting = new Promise<void>((resolve) => {
       const cb = (sig: DataLinkSignal): void => {
         if (sig.type === "DL_DISCONNECT_confirm" || sig.type === "DL_DISCONNECT_indication") {
           this.offDataLinkSignal(cb);
+          this.disconnecting = null;
           resolve();
         }
       };
       this.onDataLinkSignal(cb);
       this.postEvent({ name: "DL_DISCONNECT_request" });
     });
+    return this.disconnecting;
   }
 }
 
@@ -548,6 +559,7 @@ export class Ax25Listener {
     // post-UA MDL negotiation. Mirrors C#'s NegotiateSrejBeforeConnectAsync.
     if (!extended && preConnectXid) {
       await this.negotiateSrejBeforeConnect(cached);
+      this.throwIfGone(cached, peer);
     }
     // Budget — (N2 + 1) × T1V matches the C# heuristic.
     const budgetMs = (ctx.n2 + 1) * ctx.t1vMs;
@@ -602,6 +614,15 @@ export class Ax25Listener {
     });
   }
 
+  /** Fail a dial whose session or listener went away while it waited. */
+  private throwIfGone(cached: CachedSession, peer: Callsign): void {
+    if (cached.dropped || !this.startedFlag) {
+      throw new Error(
+        `outbound connect to ${peer.toString()} aborted: the listener was stopped, or its session dropped, before it was sent.`,
+      );
+    }
+  }
+
   /**
    * Wait until the cached session holds no saved input and is not releasing a
    * link. A session saving a disconnect belongs to a dial that has not settled;
@@ -621,17 +642,13 @@ export class Ax25Listener {
       wake(cached.waiters);
     }, budgetMs);
     try {
-      while (isSettling(cached) && !cached.dropped && !expired) {
+      while (isSettling(cached) && !cached.dropped && this.startedFlag && !expired) {
         await new Promise<void>((resolve) => cached.waiters.add(resolve));
       }
     } finally {
       clearTimeout(timer);
     }
-    if (cached.dropped) {
-      throw new Error(
-        `outbound connect to ${peer.toString()} aborted: its session was dropped while an earlier link was still settling.`,
-      );
-    }
+    this.throwIfGone(cached, peer);
     if (isSettling(cached)) {
       throw new Error(
         `outbound connect to ${peer.toString()} timed out after ${(budgetMs / 1000).toFixed(1)}s waiting for an earlier link to settle.`,
@@ -845,7 +862,10 @@ export class Ax25Listener {
     }
     // Cancel timers on every cached session so background timer
     // expiries don't fire after stop.
-    for (const cached of this.sessions.values()) cancelTimers(cached);
+    for (const cached of this.sessions.values()) {
+      silence(cached);
+      wake(cached.waiters);
+    }
   }
 
   /** Dispose the listener: stop the pump + clear the per-peer cache. */
@@ -1103,8 +1123,12 @@ export class Ax25Listener {
       const built = this.buildSession(peer, true);
       this.addToCache(peer, built);
       this.options.configureSession?.(built.session);
-      built.session.context.srejEnabled = true;
-      built.session.context.implicitReject = false;
+      // Only for a command that will be answered: with P=0 no merge runs (figure
+      // C5.1), and SREJ would stay on for a link nobody negotiated it for.
+      if (framePollFinal(parsed)) {
+        built.session.context.srejEnabled = true;
+        built.session.context.implicitReject = false;
+      }
       built.mdl.respondToXidCommand(parsed);
       return;
     }
@@ -1383,13 +1407,17 @@ function wake(waiters: Set<() => void>): void {
   for (const resolve of due) resolve();
 }
 
-function cancelTimers(cached: CachedSession): void {
-  for (const timer of ["T1", "T2", "T3", "TM201"] as const) cached.scheduler.cancel(timer);
+/** Stop everything the session would do by itself. */
+function silence(cached: CachedSession): void {
+  // Not just TM201: an exchange left open with no timer would never end, and
+  // would keep every later one from starting.
+  cached.mdl.stop();
+  for (const timer of ["T1", "T2", "T3"] as const) cached.scheduler.cancel(timer);
 }
 
 /** Retire a session for good: timers off, and any dial waiting on it told. */
 function drop(cached: CachedSession): void {
-  cancelTimers(cached);
+  silence(cached);
   cached.dropped = true;
   wake(cached.waiters);
 }

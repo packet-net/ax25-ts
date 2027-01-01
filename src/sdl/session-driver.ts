@@ -152,7 +152,10 @@ export class SdlSessionDriver {
   private readonly guards: GuardEvaluator;
   private readonly subroutines: SubroutineRegistry;
   private readonly hooks: SessionDriverHooks;
+  /** Events posted from outside, waiting their turn. */
   private readonly pendingEvents: Ax25Event[] = [];
+  /** Events the running transition's own actions posted; they go first. */
+  private readonly derivedEvents: Ax25Event[] = [];
   /** True while {@link postEvent} is working through the queue. */
   private dispatching = false;
   /**
@@ -289,6 +292,7 @@ export class SdlSessionDriver {
     this.setState(state);
     this.heldInputs.length = 0;
     this.pendingEvents.length = 0;
+    this.derivedEvents.length = 0;
     this.droppedUa = null;
     this.connectingUa = null;
     this.lastFrameZero = null;
@@ -323,20 +327,30 @@ export class SdlSessionDriver {
       this.dispatching = false;
       // Empty unless a dispatch threw; then what was queued behind it goes too.
       this.pendingEvents.length = 0;
+      this.derivedEvents.length = 0;
     }
   }
 
+  /**
+   * Work through the queue. Each event is finished completely - what its
+   * actions posted, then whatever I frames may now be sent - before the next,
+   * so data posted ahead of a disconnect is on the air before the DISC.
+   */
   private drain(): void {
     while (this.pendingEvents.length > 0) {
-      const next = this.pendingEvents.shift()!;
-      this.dispatchOne(next);
+      this.dispatchWithDerived(this.pendingEvents.shift()!);
+      // The synthetic-event drain the figures rely on: figc4.4 t18 pushes onto
+      // IFrameQueue; t19/t20 handle the synthetic pop event by emitting the
+      // I-frame on the wire. Without this, DL-DATA-request would silently sit on
+      // the queue.
+      this.drainIFrameQueue();
     }
-    // After every drain, see whether conditions allow an I-frame to
-    // pop off the queue. This is the synthetic-event drain the figures
-    // rely on: figc4.4 t18 pushes onto IFrameQueue; t19/t20 handle the
-    // synthetic pop event by emitting the I-frame on the wire. Without
-    // this, DL-DATA-request would silently sit on the queue.
-    this.drainIFrameQueue();
+  }
+
+  /** Dispatch `event`, then the events its actions posted (LM-SEIZE confirm). */
+  private dispatchWithDerived(event: Ax25Event): void {
+    this.dispatchOne(event);
+    while (this.derivedEvents.length > 0) this.dispatchOne(this.derivedEvents.shift()!);
   }
 
   private dispatchOne(event: Ax25Event): void {
@@ -487,7 +501,7 @@ export class SdlSessionDriver {
         sendFrame: this.hooks.sendFrame,
         emitUpward: this.hooks.emitUpward,
         subroutines: this.subroutines,
-        postEvent: (evt) => this.pendingEvents.push(evt),
+        postEvent: (evt) => this.derivedEvents.push(evt),
       };
       const vaBefore = this.context.va;
       const stateBefore = this.state;
@@ -709,7 +723,7 @@ export class SdlSessionDriver {
         sendFrame: this.hooks.sendFrame,
         emitUpward: this.hooks.emitUpward,
         subroutines: this.subroutines,
-        postEvent: (evt) => this.pendingEvents.push(evt),
+        postEvent: (evt) => this.derivedEvents.push(evt),
       };
       this.dispatcher.execute(REACKNOWLEDGE_STEPS, tx, this.state);
     } finally {
@@ -941,18 +955,11 @@ export class SdlSessionDriver {
       this.canTransmitIFrame()
     ) {
       const entry = this.context.iFrameQueue.shift()!;
-      this.pendingEvents.push({
+      this.dispatchWithDerived({
         name: "I_frame_pops_off_queue",
         data: entry.data,
         pid: entry.pid,
       });
-      // Recurse: dispatch the synthetic event(s) we just queued. Don't
-      // recurse via drain() because that would re-drain the I-frame
-      // queue twice; instead inline the dispatch.
-      while (this.pendingEvents.length > 0) {
-        const next = this.pendingEvents.shift()!;
-        this.dispatchOne(next);
-      }
     }
   }
 

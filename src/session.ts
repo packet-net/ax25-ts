@@ -171,7 +171,9 @@ export class Ax25Session {
   /** Initiate disconnect. Resolves when the link is fully torn down. */
   async disconnect(): Promise<void> {
     if (this.driver.currentState === "Disconnected") return;
-    if (this.driver.currentState === "AwaitingRelease") {
+    // Already asked for, whether the DISC is out, is queued behind the handler
+    // that is running, or is held until the link settles: join that request.
+    if (this.disconnectResolver !== null || this.driver.currentState === "AwaitingRelease") {
       return new Promise<void>((resolve) => {
         const prev = this.disconnectResolver;
         this.disconnectResolver = {

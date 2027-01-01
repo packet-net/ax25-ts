@@ -5,6 +5,8 @@ import {
   type Ax25SessionQuirks,
   defaultSessionQuirks,
 } from "../../src/sdl/session-quirks.js";
+import { createSessionContext } from "../../src/sdl/session-context.js";
+import { applyNegotiated } from "../../src/sdl/xid-negotiator.js";
 import { encodeXid, tryParseXid } from "../../src/xid.js";
 import { type Endpoint, TwoStationHarness } from "./two-station-harness.js";
 
@@ -96,7 +98,40 @@ describe("the XID command (figure C5.1)", () => {
   });
 });
 
+it("a response that arrives after the peer reset the link to mod-8 leaves it mod-8", () => {
+  const h = build();
+  dropCommandsFromA(h);
+  h.startNegotiation(h.a);
+  h.a.context.isExtended = false; // the peer's SABM
+  h.a.mdl.onXidReceived(
+    xid({
+      destination: h.a.context.local,
+      source: h.a.context.remote,
+      info: encodeXid(Ax25ManagementDataLink.defaultOfferFor(h.b.context)),
+      isCommand: false,
+      pollFinal: true,
+    }),
+  );
+  expect(h.a.mdlState).toBe("Ready");
+  expect(h.a.context.isExtended).toBe(false);
+});
+
 describe("the XID responder (figure C5.1, XID Command)", () => {
+  it("merges every parameter against the offer it had when the command came", () => {
+    const h = build();
+    const ours = Ax25ManagementDataLink.defaultOfferFor(h.a.context);
+    const expected = createSessionContext(h.a.context.local, h.a.context.remote);
+    Object.assign(expected, { isExtended: true, srejEnabled: true, k: h.a.context.k, n2: h.a.context.n2, t1vMs: h.a.context.t1vMs, srtMs: h.a.context.srtMs });
+    const command = xidCommandTo(h.a, true);
+    const theirs = tryParseXid(command.info);
+    if (!theirs.ok) throw new Error("bad test XID");
+    applyNegotiated(expected, ours, theirs.parameters);
+    h.a.mdl.respondToXidCommand(command);
+    expect(Ax25ManagementDataLink.defaultOfferFor(h.a.context)).toEqual(
+      Ax25ManagementDataLink.defaultOfferFor(expected),
+    );
+  });
+
   it("P=1: applies the merge and answers the agreed values with F=1", () => {
     const h = build();
     h.a.mdl.respondToXidCommand(xidCommandTo(h.a, true));
