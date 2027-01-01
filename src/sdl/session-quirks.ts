@@ -459,40 +459,63 @@ export interface Ax25SessionQuirks {
   ax25Spec48DmRejectionDegradesToV20: boolean;
 
   /**
-   * Work around `packethacking/ax25spec#47`: figc4.5 (Timer Recovery) draws the
-   * in-sequence `I_received` stored-frame drain loop body with
-   * `V(r) := V(r) - 1`, where the structurally-identical figc4.4 (Connected)
-   * handler — same path, same pre-loop `V(r) := V(r) + 1`, same
-   * `loop_while i_vr_i_frame_stored` body — uses `V(r) := V(r) + 1`. The drain
-   * delivers each consecutively-stored (previously SREJ-gap-filled) frame and
-   * must *advance* V(R) past it; the decrement cancels the pre-loop increment the
-   * moment one stored frame is drained, so a station recovering an SREJ gap
-   * *while in Timer Recovery* delivers the gap-filled frames but leaves V(R)
-   * pointing back at an already-delivered sequence number. The peer's next
-   * genuine (still-unacknowledged-window) retransmit is then taken for new data
-   * and **re-delivered**, and the link fails to converge — reproduced under
-   * SIMULTANEOUS bidirectional SREJ at low n (k = 4): A delivers the peer's
-   * two-frame stream twice (`[0x80, 0x81, 0x80, 0x81]`).
+   * Work around `packethacking/ax25spec#126`: the management data-link figures
+   * (C5.1, C5.2) clear a retry count as `AV`, increment it as `RC` and test it
+   * as `AC` against NM201. Run as drawn, `AC` never changes, so the XID retry
+   * limit is never reached.
    *
-   * When `true` (default), the figc4.5 stored-frame drain advances V(R) — the
-   * loop-body `V(r) := V(r) - 1` verb is rewritten to `V(r) := V(r) + 1` in the
-   * {@link ActionDispatcher} — matching figc4.4 and §6.4.2.1 ("accepts the
-   * received I frame, increments its receive state variable"), so a
-   * Timer-Recovery stored-frame drain leaves V(R) correctly past the delivered
-   * frames. The verb `V(r) := V(r) - 1` appears *only* in these three figc4.5
-   * drain loops (no other transition uses it — verified against the `ax25sdl`
-   * tables: 3 occurrences, all in `timer_recovery.g`), so the rewrite is
-   * precisely scoped and inert everywhere else. When `false`
-   * ({@link strictlyFaithfulSessionQuirks}), the figure runs as drawn (the
-   * decrement, reproducing the duplicate-delivery / non-convergence for strict
-   * conformance study). De-facto corroboration: direwolf's `dl_data_indication`
-   * drain (`ax25_link.c`) advances `state->vr` as it pulls each stored frame off
-   * `rxdata_by_ns[]` — it never decrements. figc4.4 being already correct is the
-   * proof the figc4.5 `-` should be `+`. Delete once `ax25sdl` ships a corrected
-   * figc4.5. Mirrors `Ax25SessionQuirks.Ax25Spec47TimerRecoveryDrainAdvancesVR`
-   * in m0lte/packet.net (PR #286).
+   * When `true` (default) the three are one counter: `AV := 0` clears `RC`, and
+   * `AC > NM201` reads it after the increment the same arm makes, so the XID
+   * command goes out NM201 + 1 times in all, as it always has. When `false`
+   * ({@link strictlyFaithfulSessionQuirks}) they are three separate variables.
+   * Delete once the figures name one variable. Mirrors
+   * `Ax25SessionQuirks.Ax25Spec126MdlRetryCountIsOneCounter` in
+   * packet-net/packet.net.
    */
-  ax25Spec47TimerRecoveryDrainAdvancesVR: boolean;
+  ax25Spec126MdlRetryCountIsOneCounter: boolean;
+
+  /**
+   * Work around `packethacking/ax25spec#127`: figure C5.2 sends the TM201
+   * expiry retry (retransmit the XID command, start TM201) to `Ready`, where a
+   * late XID response is an unexpected one (error B) and a second TM201 expiry
+   * has no arm.
+   *
+   * When `true` (default) the retry stays in `Negotiating`. When `false`
+   * ({@link strictlyFaithfulSessionQuirks}) it goes to `Ready` as drawn. Delete
+   * once the figure keeps the retry in Negotiating. Mirrors
+   * `Ax25SessionQuirks.Ax25Spec127MdlRetryStaysNegotiating` in
+   * packet-net/packet.net.
+   */
+  ax25Spec127MdlRetryStaysNegotiating: boolean;
+
+  /**
+   * Work around `packethacking/ax25spec#128`: the FRMR response arms of figure
+   * C5.2 go to `Ready` without stopping TM201, which then expires in `Ready`
+   * where it has no arm.
+   *
+   * When `true` (default) both FRMR arms stop TM201 first. The MDL-ERROR (E)
+   * the Yes arm raises is left as drawn: C5.3 does not define code E, and the
+   * listener treats anything but a confirm as "not negotiated". When `false`
+   * ({@link strictlyFaithfulSessionQuirks}) TM201 keeps running. Delete once
+   * the figure stops TM201 on both arms. Mirrors
+   * `Ax25SessionQuirks.Ax25Spec128MdlFrmrStopsTm201` in packet-net/packet.net.
+   */
+  ax25Spec128MdlFrmrStopsTm201: boolean;
+
+  /**
+   * Work around `packethacking/ax25spec#132`: figure C5.2 saves an XID command
+   * received while negotiating, so it goes unanswered until our own exchange
+   * ends.
+   *
+   * When `true` (default) it is answered at once by Ready's XID Command arms
+   * (figure C5.1) and the negotiation carries on, which is what an answering
+   * station has always done. When `false`
+   * ({@link strictlyFaithfulSessionQuirks}) it is saved as drawn. Delete once
+   * the figure answers it. Mirrors
+   * `Ax25SessionQuirks.Ax25Spec132MdlAnswersXidCommandWhileNegotiating` in
+   * packet-net/packet.net.
+   */
+  ax25Spec132MdlAnswersXidCommandWhileNegotiating: boolean;
 
   /**
    * Work around `packethacking/ax25spec#9`: the figures only reset the retry
@@ -586,7 +609,10 @@ export const defaultSessionQuirks: Ax25SessionQuirks = {
   ax25Spec44Mod128ConnectRoutesToV22: true,
   ax25Spec45FrmrFallbackReestablishesV20: true,
   ax25Spec48DmRejectionDegradesToV20: true,
-  ax25Spec47TimerRecoveryDrainAdvancesVR: true,
+  ax25Spec126MdlRetryCountIsOneCounter: true,
+  ax25Spec127MdlRetryStaysNegotiating: true,
+  ax25Spec128MdlFrmrStopsTm201: true,
+  ax25Spec132MdlAnswersXidCommandWhileNegotiating: true,
   ax25Spec9AckProgressResetsRc: true,
   ax25Spec13ClampSrejWindowToHalfModulus: true,
 };
@@ -609,7 +635,10 @@ export const strictlyFaithfulSessionQuirks: Ax25SessionQuirks = {
   ax25Spec44Mod128ConnectRoutesToV22: false,
   ax25Spec45FrmrFallbackReestablishesV20: false,
   ax25Spec48DmRejectionDegradesToV20: false,
-  ax25Spec47TimerRecoveryDrainAdvancesVR: false,
+  ax25Spec126MdlRetryCountIsOneCounter: false,
+  ax25Spec127MdlRetryStaysNegotiating: false,
+  ax25Spec128MdlFrmrStopsTm201: false,
+  ax25Spec132MdlAnswersXidCommandWhileNegotiating: false,
   ax25Spec9AckProgressResetsRc: false,
   ax25Spec13ClampSrejWindowToHalfModulus: false,
 };
@@ -651,9 +680,12 @@ export const sessionQuirkSpecIssues: Readonly<
   ax25Spec43DlFlowOffEntersBusy: specIssue(43),
   ax25Spec44Mod128ConnectRoutesToV22: specIssue(44),
   ax25Spec45FrmrFallbackReestablishesV20: specIssue(45),
-  ax25Spec47TimerRecoveryDrainAdvancesVR: specIssue(47),
   ax25Spec48DmRejectionDegradesToV20: specIssue(48),
   ax25Spec50RepeatedConnectSabmReacknowledged: specIssue(50, 881),
   ax25Spec114RepeatedConnectUaIgnored: specIssue(114, 880),
   ax25Spec114UnexpectedUaIgnored: specIssue(114, 880),
+  ax25Spec126MdlRetryCountIsOneCounter: specIssue(126),
+  ax25Spec127MdlRetryStaysNegotiating: specIssue(127),
+  ax25Spec128MdlFrmrStopsTm201: specIssue(128),
+  ax25Spec132MdlAnswersXidCommandWhileNegotiating: specIssue(132),
 });

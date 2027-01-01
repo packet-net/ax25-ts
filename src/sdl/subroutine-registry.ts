@@ -1,6 +1,6 @@
 import { DataLinkSubroutines, type SubroutineSpec } from "ax25sdl";
 import type { TransitionContext } from "./action-dispatcher.js";
-import { GuardEvaluationError, type GuardEvaluator } from "./guard-evaluator.js";
+import type { GuardEvaluator } from "./guard-evaluator.js";
 import {
   executeWithLoops,
   type SdlActionExecutor,
@@ -143,17 +143,7 @@ export class DefaultSubroutineRegistry implements SubroutineRegistry {
     // (matches the pre-figc4.7 behaviour).
     if (this.wiredDispatcher == null || this.wiredGuards == null) return;
     for (const path of spec.paths) {
-      let guardHolds: boolean;
-      try {
-        guardHolds = this.wiredGuards.evaluate(path.guard);
-      } catch (e) {
-        // Predicate not bound yet — treat the path as not-matching so the
-        // subroutine degrades to no-op rather than crashing the calling
-        // transition. Mirrors the C# walker's GuardEvaluationException catch.
-        if (e instanceof GuardEvaluationError) continue;
-        throw e;
-      }
-      if (!guardHolds) continue;
+      if (!this.wiredGuards.evaluate(path.guard)) continue;
       executeWithLoops(
         path.actions,
         path.loops,

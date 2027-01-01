@@ -17,9 +17,9 @@ import type { Ax25SessionContext } from "./session-context.js";
  *
  * Pulled out of the MDL driver into pure static merge functions so the
  * per-parameter rules are unit-testable in isolation and carry their spec
- * citations inline. The MDL figc5.2 "Apply Negotiated Parameters" box is a
- * single placeholder verb in the prose-bootstrap SDL (the figc5.3–figc5.8
- * per-parameter subroutines were not transcribed); this is its runtime body.
+ * citations inline. Figures C5.1 and C5.2 draw one box per parameter (the six
+ * `… Negotiation Response` and `Complete … Negotiation` boxes);
+ * {@link applyNegotiatedParameter} is the runtime body of each.
  *
  * "offered" = the parameters we put in our XID *command* (our Rx capability /
  * preference). "response" = the parameters the peer returned in its XID
@@ -35,14 +35,61 @@ import type { Ax25SessionContext } from "./session-context.js";
  */
 
 /**
+ * One of the six parameters the management data link negotiates, each with its
+ * own box in figures C5.1 and C5.2. Mirrors the C# `XidParameter`.
+ */
+export type XidParameter =
+  | "classesOfProcedures"
+  | "optionalFunctions"
+  | "n1"
+  | "window"
+  | "retry"
+  | "t1";
+
+/**
  * Apply the §6.3.2 reverts-to merge of `offered` (what we sent in our XID
  * command) and `response` (what the peer returned in its XID response) to
  * `context`, replacing the forced establishment defaults with the negotiated
  * values. Each parameter absent from *both* offers retains the context's
  * current value (§4.3.3.7 ¶1024 / §6.3.2 "if this field is not present, the
- * current values are retained").
+ * current values are retained"). Runs every {@link XidParameter}.
  */
 export function applyNegotiated(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
+  applyOptionalFunctions(context, offered, response);
+  applyClassesOfProcedures(context, offered, response);
+  applyWindow(context, offered, response);
+  applyN1(context, offered, response);
+  applyT1(context, offered, response);
+  applyRetry(context, offered, response);
+}
+
+/**
+ * Apply the §6.3.2 merge of one parameter: the body of that parameter's box in
+ * figures C5.1 (Response) and C5.2 (Complete). Mirrors the C#
+ * `XidNegotiator.Apply`.
+ */
+export function applyNegotiatedParameter(
+  parameter: XidParameter,
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
+  switch (parameter) {
+    case "classesOfProcedures": applyClassesOfProcedures(context, offered, response); return;
+    case "optionalFunctions": applyOptionalFunctions(context, offered, response); return;
+    case "n1": applyN1(context, offered, response); return;
+    case "window": applyWindow(context, offered, response); return;
+    case "retry": applyRetry(context, offered, response); return;
+    case "t1": applyT1(context, offered, response); return;
+  }
+}
+
+/** PI=3: reject scheme, modulo and segmenter. */
+function applyOptionalFunctions(
   context: Ax25SessionContext,
   offered: XidParameters,
   response: XidParameters,
@@ -80,7 +127,14 @@ export function applyNegotiated(
   context.implicitReject = !agreedSelectiveReject;
   context.isExtended = agreedModulo128;
   context.segmenterReassemblerEnabled = agreedSegmenter;
+}
 
+/** PI=2: duplex. */
+function applyClassesOfProcedures(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
   // ─── Classes of Procedures (PI=2): duplex ────────────────────────────
   //
   // §6.3.2 ¶1424: "reverts to half-duplex if either TNC cannot support
@@ -92,7 +146,14 @@ export function applyNegotiated(
     response.classesOfProcedures ?? CLASSES_OF_PROCEDURES_HALF_DUPLEX;
   const agreedFullDuplex = !ourCop.halfDuplex && !theirCop.halfDuplex;
   context.halfDuplex = !agreedFullDuplex;
+}
 
+/** PI=8: the window k. */
+function applyWindow(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
   // ─── Window Size Receive k (PI=8): notification / min ────────────────
   //
   // §6.3.2 ¶1430 / §4.3.3.7: k is a NOTIFICATION of the receiver's buffering
@@ -103,7 +164,14 @@ export function applyNegotiated(
   // context's current value (which establishment seeded to 4/32 by modulo).
   const agreedK = minPresent(offered.windowSizeRx, response.windowSizeRx);
   if (agreedK !== undefined) context.k = agreedK;
+}
 
+/** PI=6: N1. */
+function applyN1(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
   // ─── I-Field Length Receive N1 (PI=6): notification / min ────────────
   //
   // §6.3.2 ¶1428 / §4.3.3.7: N1 is likewise a notification ("the maximum size
@@ -116,7 +184,14 @@ export function applyNegotiated(
     iFieldLengthRxOctets(response),
   );
   if (agreedN1 !== undefined) context.n1 = agreedN1;
+}
 
+/** PI=9: T1. */
+function applyT1(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
   // ─── Acknowledge Timer T1 (PI=9): greater ────────────────────────────
   //
   // §6.3.2 ¶1432: "Function reverts to the greater of the values offered in
@@ -129,7 +204,14 @@ export function applyNegotiated(
     context.t1vMs = agreedT1;
     context.srtMs = agreedT1 / 2;
   }
+}
 
+/** PI=10: N2. */
+function applyRetry(
+  context: Ax25SessionContext,
+  offered: XidParameters,
+  response: XidParameters,
+): void {
   // ─── Retries N2 (PI=10): greater ─────────────────────────────────────
   //
   // §6.3.2 ¶1434: "reverts to the greater of the values offered." (The prose
@@ -154,9 +236,8 @@ export function applyNegotiated(
  *   - Retries N2 = 10
  *
  * The data-link `set_version_2_0` verb only clears `isExtended` (the data-link
- * figc4.6 fallback runs its remaining v2.0 verbs separately). The MDL figc5.2
- * FRMR transition draws a single `Set Version 2.0` box, so the MDL owes the
- * complete set here. §1436's k=7 is the version-2.0 default; note it is NOT the
+ * figc4.6 fallback runs its remaining v2.0 verbs separately). The MDL figure
+ * C5.2 FRMR arm draws `Set Version 2.0 Defaults`, which is the complete set. §1436's k=7 is the version-2.0 default; note it is NOT the
  * mod-8 XID offer default (k=4) — the v2.0 fallback explicitly uses 7. The
  * segmenter/reassembler is a v2.2-only capability (§1419) so it is disabled on
  * the v2.0 fallback. Mirrors the C# `XidNegotiator.ApplyVersion20Defaults`.

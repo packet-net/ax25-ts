@@ -21,13 +21,13 @@ import {
 import type { Ax25Event } from "./events.js";
 import {
   type Ax25SessionContext,
-  decrementSeq,
   incrementSeq,
   isOutstanding,
   pruneAcknowledgedSentIFrames,
 } from "./session-context.js";
 import type { SubroutineRegistry } from "./subroutine-registry.js";
 import type { TimerName, TimerScheduler } from "./timer-scheduler.js";
+import { applyVersion20Defaults, type XidParameter } from "./xid-negotiator.js";
 
 /**
  * Carries the running state of a single transition's action chain. Each
@@ -95,11 +95,12 @@ export type DataLinkSignal =
  * consumer via the {@link MdlDispatcherHooks.sendMdl} callback. Mirrors the C#
  * `MdlSignal` records.
  *
- * The error `code` is the §C5.3 management error-code letter: `"B"` —
- * unexpected XID response (received in Ready); `"C"` — management retry limit
- * exceeded (TM201/NM201 exhausted); `"D"` — XID response without F=1. (Error
- * `"A"` — XID command without P=1 — is figc5.x reception-path detail not
- * encoded by the prose bootstrap.)
+ * The error `code` is the §C5.3 management error-code letter: `"A"` — XID
+ * command without P=1 (it is not answered); `"B"` — unexpected XID response
+ * (received in Ready); `"C"` — management retry limit exceeded (TM201/NM201
+ * exhausted); `"D"` — XID response without F=1. `"E"` is raised by figure C5.2
+ * when a FRMR rejects our XID command and the version 2.0 defaults are
+ * installed; §C5.3 does not define it.
  */
 export type MdlSignal =
   | { type: "MDL_NEGOTIATE_confirm" }
@@ -113,24 +114,30 @@ export type MdlSignal =
  * interpreter. They default to no-ops / the data-link semantics so a data-link
  * dispatcher built without them is unaffected; only the
  * {@link Ax25ManagementDataLink} driver wires real callbacks. Mirrors the C#
- * `ActionDispatcher`'s `sendMdl` / `sendXidCommand` / `applyNegotiatedParameters`
- * / `setVersion20` constructor hooks.
+ * `ActionDispatcher`'s MDL constructor hooks.
  */
 export interface MdlDispatcherHooks {
   /**
-   * Called when the MDL `XID_command` verb fires — build and send our XID
-   * *command* frame carrying the offered parameter set (§6.3.2). The U-frame
-   * factory path can't carry an info field through the dispatcher's pending
-   * accumulator, so this routes through a dedicated builder the driver supplies.
+   * One of the six `Initiate … Negotiation` boxes (figure C5.1): add that
+   * parameter of our offer to the XID command being built.
    */
+  readonly initiateNegotiation?: (parameter: XidParameter) => void;
+  /** `XID Command`: send the command the Initiate boxes built. */
   readonly sendXidCommand?: (tx: TransitionContext) => void;
+  /** `Retransmit XID Command` (figure C5.2, TM201 expiry): send it again. */
+  readonly retransmitXidCommand?: (tx: TransitionContext) => void;
   /**
-   * Called when the MDL `Apply Negotiated Parameters` verb fires (figc5.2) —
-   * the §6.3.2 reverts-to merge of our offer and the peer's XID response.
-   * Defaults to a no-op (the figc5.3–figc5.8 per-parameter subroutines are an
-   * un-transcribed placeholder); the driver supplies the real merge.
+   * One of the six `Complete … Negotiation` boxes (figure C5.2): the §6.3.2
+   * merge of that parameter of our offer and the peer's XID response.
    */
-  readonly applyNegotiatedParameters?: (tx: TransitionContext) => void;
+  readonly completeNegotiation?: (parameter: XidParameter, tx: TransitionContext) => void;
+  /**
+   * One of the six `… Negotiation Response` boxes (figure C5.1): the same merge
+   * against the peer's XID command, and the agreed value into the response.
+   */
+  readonly respondToNegotiation?: (parameter: XidParameter, tx: TransitionContext) => void;
+  /** `XID Response`: send the response the Response boxes built. */
+  readonly sendXidResponse?: (tx: TransitionContext) => void;
   /** Called when the MDL machine raises a Layer-3 signal (confirm / error). */
   readonly sendMdl?: (signal: MdlSignal) => void;
   /**
@@ -141,24 +148,25 @@ export interface MdlDispatcherHooks {
    */
   readonly onMdlNegotiateRequest?: () => void;
   /**
-   * Override for the shared `set_version_2_0` verb. Defaults to the data-link
-   * figc4.6 semantics (clear `isExtended` only — the data-link path runs its
-   * remaining v2.0 verbs separately). The MDL driver overrides it with the
-   * complete §1436 version-2.0 default set, since the figc5.2 FRMR path draws a
-   * single "Set Version 2.0" box that stands in for the whole set.
+   * `Set Segmentor Off` (figure C5.2, FRMR arm). Defaults to the dispatcher's
+   * own context; the MDL driver points it at the real link.
    */
-  readonly setVersion20?: (ctx: Ax25SessionContext) => void;
+  readonly setSegmentorOff?: (ctx: Ax25SessionContext) => void;
+  /**
+   * `Set Version 2.0 Defaults` (figure C5.2, FRMR arm): the complete §6.3.2
+   * version 2.0 parameter set. Defaults to the dispatcher's own context; the
+   * MDL driver points it at the real link.
+   */
+  readonly setVersion20Defaults?: (ctx: Ax25SessionContext) => void;
 }
 
 /**
- * Thrown when an action verb fired through the dispatcher isn't handled by any
- * case arm. With well-typed data this is now unreachable: `ActionStep.verb` is
- * the closed {@link Ax25ActionVerb} union and the dispatcher's switch is
- * exhaustive (the `never` default makes an unhandled verb a compile error), so
- * a missing case is caught by `tsc` rather than at runtime. This survives as
- * defence-in-depth for untyped runtime data that bypassed the type system
- * (e.g. a hand-built step cast to the union). The message names the verb and
- * surrounding state.
+ * Thrown when a table names an action verb no case arm handles. `Ax25ActionVerb`
+ * also carries the verbs of machines this runtime does not run (the physical
+ * layer, the link multiplexer, the segmenter), so the switch cannot be
+ * exhaustive at compile time; `tests/TableSurface.test.ts` computes the verbs the
+ * run tables use and fails on any the dispatcher does not handle. The message
+ * names the verb and surrounding state.
  */
 export class UnknownActionError extends Error {
   constructor(verb: string, currentState: string) {
@@ -179,12 +187,10 @@ export class UnknownActionError extends Error {
  * The verb vocabulary is the closed {@link Ax25ActionVerb} union generated by
  * ax25sdl (0.8.0+), where codegen is the sole canonicaliser — every emitted
  * `ActionStep.verb` is already its one canonical spelling, so the dispatcher
- * switches on the verb directly with no runtime alias layer. The switch is
- * exhaustive: its `never` default turns a new/renamed union member with no
- * case into a `tsc` error (see {@link assertExhaustiveVerb}), so a verb can
- * never silently no-op. This is the same shape as the C# `ActionDispatcher`
- * (which folds spellings up-front via ActionVerbAliases; here the fold lives
- * in codegen instead).
+ * switches on the verb directly with no runtime alias layer. A verb with no case
+ * throws {@link UnknownActionError} naming it, so it can never silently no-op;
+ * `tests/TableSurface.test.ts` catches one before release. This is the same shape
+ * as the C# `ActionDispatcher`.
  *
  * figc4.7 subroutines route through the {@link SubroutineRegistry} walker
  * once the driver has wired it (`Enquiry_Response`, `Select_T1`,
@@ -329,25 +335,6 @@ export class ActionDispatcher {
       verb = "N(r) := V(r)";
     }
 
-    // Quirk ax25Spec47TimerRecoveryDrainAdvancesVR (default on): figc4.5's
-    // in-sequence I_received stored-frame drain loop body draws
-    // `V(r) := V(r) - 1`, where the structurally-identical figc4.4 (Connected)
-    // handler uses `V(r) := V(r) + 1`. The drain must ADVANCE V(R) past each
-    // consecutively-stored (SREJ-gap-filled) frame it delivers; the decrement
-    // leaves V(R) under-advanced, so the peer's next genuine window retransmit
-    // is re-accepted and re-delivered and the link fails to converge
-    // (packethacking/ax25spec#47; direwolf's dl_data_indication drain advances
-    // vr). The verb `V(r) := V(r) - 1` appears ONLY in these three figc4.5 drain
-    // loops, so rewriting it to `V(r) := V(r) + 1` is precisely scoped — no
-    // trigger gate needed. Remove once ax25sdl ships a corrected figc4.5. Mirrors
-    // the C# ActionDispatcher.Execute interception (m0lte/packet.net#286).
-    if (
-      ctx.quirks.ax25Spec47TimerRecoveryDrainAdvancesVR &&
-      verb === "V(r) := V(r) - 1"
-    ) {
-      verb = "V(r) := V(r) + 1";
-    }
-
     switch (verb) {
       // ─── Flag mutations ────────────────────────────────────────────
       case "Set Own Receiver Busy":     ctx.ownReceiverBusy = true; return;
@@ -413,16 +400,9 @@ export class ActionDispatcher {
         return;
 
       // ─── Modulus / version selection ──────────────────────────────
-      // set_version_2_0 is shared between the data-link figc4.6 FRMR fallback
-      // and the MDL figc5.2 FRMR (pre-v2.2 peer) path. Routed through the
-      // injectable setVersion20 hook: the data-link default clears isExtended
-      // only (its other v2.0 verbs run separately); the MDL driver overrides it
-      // to install the full §1436 v2.0 default set (the figc5.2 box stands in
-      // for the whole set). Mirrors ActionDispatcher.cs.
-      case "set_version_2_0":
-        if (this.mdl.setVersion20) this.mdl.setVersion20(ctx);
-        else ctx.isExtended = false;
-        return;
+      // figc4.6's FRMR fallback runs its other v2.0 verbs separately, so this
+      // one clears isExtended only.
+      case "set_version_2_0":           ctx.isExtended = false; return;
       case "Set Version 2.2":           ctx.isExtended = true;  return;
       case "Modulo := 8":               ctx.isExtended = false; return;
       case "Modulo := 128":             ctx.isExtended = true;  return;
@@ -490,13 +470,6 @@ export class ActionDispatcher {
       case "V(s) := V(s) + 1":          ctx.vs = incrementSeq(ctx, ctx.vs); return;
       case "V(r) := 0":                 ctx.vr = 0; return;
       case "V(r) := V(r) + 1":          ctx.vr = incrementSeq(ctx, ctx.vr); return;
-      // figc4.5 Timer Recovery draws the stored-frame drain with V(r) := V(r) - 1,
-      // a confirmed figure defect (packethacking/ax25spec#47): figc4.4's
-      // structurally-identical drain uses V(r) := V(r) + 1, so the drain must
-      // ADVANCE V(R). The ax25Spec47TimerRecoveryDrainAdvancesVR quirk (default on)
-      // rewrites this verb to "V(r) := V(r) + 1" before reaching this switch, so
-      // this faithful-decrement arm runs only under strictlyFaithfulSessionQuirks.
-      case "V(r) := V(r) - 1":          ctx.vr = decrementSeq(ctx, ctx.vr); return;
       case "V(a) := 0":                 ctx.va = 0; return;
       case "RC := 0":                   ctx.rc = 0; return;
       case "RC := 1":                   ctx.rc = 1; return;
@@ -636,26 +609,60 @@ export class ActionDispatcher {
       // in a data-link table is inert rather than a crash (it can't happen —
       // the tables are disjoint). Mirrors the C# ActionDispatcher MDL arms.
       //
-      // XID_command (signal_lower): build + send our XID *command* frame
-      // carrying the offered parameter set (§6.3.2). The U-frame factory path
-      // can't carry an info field through tx.pending, so it routes through the
-      // dedicated builder hook the MDL driver supplies.
-      case "XID_command":               this.mdl.sendXidCommand?.(tx); return;
+      // Figure C5.1 builds the XID command one parameter at a time (the six
+      // Initiate boxes), then `P := 1`, then `XID Command` sends it. An XID
+      // command received runs the six Response boxes and `XID Response`, and the
+      // response to ours runs the six Complete boxes (figure C5.2). The frame
+      // carries an information field, which tx.pending cannot, so the MDL driver
+      // builds it behind these hooks.
+      case "Initiate Classes of Procedures Negotiation": this.mdl.initiateNegotiation?.("classesOfProcedures"); return;
+      case "Initiate Optional Functions Negotiation": this.mdl.initiateNegotiation?.("optionalFunctions"); return;
+      case "Initiate N1 Negotiation": this.mdl.initiateNegotiation?.("n1"); return;
+      case "Initiate Window Negotiation": this.mdl.initiateNegotiation?.("window"); return;
+      case "Initiate Retry Negotiation": this.mdl.initiateNegotiation?.("retry"); return;
+      case "Initiate T1 Negotiation": this.mdl.initiateNegotiation?.("t1"); return;
+      case "Complete Classes of Procedures Negotiation": this.mdl.completeNegotiation?.("classesOfProcedures", tx); return;
+      case "Complete Optional Functions Negotiation": this.mdl.completeNegotiation?.("optionalFunctions", tx); return;
+      case "Complete N1 Negotiation": this.mdl.completeNegotiation?.("n1", tx); return;
+      case "Complete Window Negotiation": this.mdl.completeNegotiation?.("window", tx); return;
+      case "Complete Retry Negotiation": this.mdl.completeNegotiation?.("retry", tx); return;
+      case "Complete T1 Negotiation": this.mdl.completeNegotiation?.("t1", tx); return;
+      case "Classes of Procedures Negotiation Response": this.mdl.respondToNegotiation?.("classesOfProcedures", tx); return;
+      case "Optional Functions Negotiation Response": this.mdl.respondToNegotiation?.("optionalFunctions", tx); return;
+      case "N1 Negotiation Response": this.mdl.respondToNegotiation?.("n1", tx); return;
+      case "Window Negotiation Response": this.mdl.respondToNegotiation?.("window", tx); return;
+      case "Retry Negotiation Response": this.mdl.respondToNegotiation?.("retry", tx); return;
+      case "T1 Negotiation Response": this.mdl.respondToNegotiation?.("t1", tx); return;
+      case "XID Command":              this.mdl.sendXidCommand?.(tx); return;
+      case "Retransmit XID Command":   this.mdl.retransmitXidCommand?.(tx); return;
+      case "XID Response":             this.mdl.sendXidResponse?.(tx); return;
+      // ax25spec#126: the figures call the one MDL retry counter AV, RC and AC.
+      case "AV := 0":
+        if (ctx.quirks.ax25Spec126MdlRetryCountIsOneCounter) ctx.rc = 0;
+        else ctx.av = 0;
+        return;
+      // The version 2.0 fallback (figure C5.2, FRMR arm).
+      case "Set Segmentor Off":
+        if (this.mdl.setSegmentorOff) this.mdl.setSegmentorOff(ctx);
+        else ctx.segmenterReassemblerEnabled = false;
+        return;
+      case "Set Version 2.0 Defaults":
+        if (this.mdl.setVersion20Defaults) this.mdl.setVersion20Defaults(ctx);
+        else applyVersion20Defaults(ctx);
+        return;
       // Start/Stop TM201 (figc5.x management retry timer, §C5.3). Armed on each
       // XID-command send, cancelled when negotiation completes; expiry routes
       // through onTimerExpiry("TM201") like the data-link timers, which the MDL
       // driver maps to a TM201_expiry event.
       case "Start TM201":               sched.arm("TM201", this.tm201Ms, () => this.onTimerExpiry("TM201")); return;
       case "Stop TM201":                sched.cancel("TM201"); return;
-      // Apply Negotiated Parameters (figc5.2, subroutine placeholder): the
-      // §6.3.2 reverts-to merge. The MDL driver supplies the real merge
-      // (XidNegotiator.applyNegotiated); default is a no-op.
-      case "Apply Negotiated Parameters": this.mdl.applyNegotiatedParameters?.(tx); return;
       // MDL → Layer 3 primitives (figc5.x, §5.1 / §C5.3).
       case "MDL_NEGOTIATE_confirm":     this.mdl.sendMdl?.({ type: "MDL_NEGOTIATE_confirm" }); return;
+      case "MDL_ERROR_indicate_A":      this.mdl.sendMdl?.({ type: "MDL_ERROR_indicate", code: "A" }); return;
       case "MDL_ERROR_indicate_B":      this.mdl.sendMdl?.({ type: "MDL_ERROR_indicate", code: "B" }); return;
       case "MDL_ERROR_indicate_C":      this.mdl.sendMdl?.({ type: "MDL_ERROR_indicate", code: "C" }); return;
       case "MDL_ERROR_indicate_D":      this.mdl.sendMdl?.({ type: "MDL_ERROR_indicate", code: "D" }); return;
+      case "MDL_ERROR_indicate_E":      this.mdl.sendMdl?.({ type: "MDL_ERROR_indicate", code: "E" }); return;
 
       case "push_frame_on_queue":
       case "Push on I Frame Queue":
@@ -785,23 +792,9 @@ export class ActionDispatcher {
         // assignment — a compile error, not a silent runtime no-op. The throw
         // is defence-in-depth for untyped runtime data (e.g. a hand-built
         // step cast to the union) and preserves {@link UnknownActionError}.
-        return assertExhaustiveVerb(verb, currentState);
+        throw new UnknownActionError(verb, currentState);
     }
   }
-}
-
-/**
- * Compile-time exhaustiveness check for the {@link Ax25ActionVerb} switch in
- * {@link ActionDispatcher.executeVerb}. Reached only if a `verb` slips past
- * every case arm; if the union and the switch agree, `verb` narrows to `never`
- * here and the parameter assignment typechecks. A new/renamed union member
- * with no case widens `verb` away from `never`, so `tsc` rejects the call —
- * forcing a case to be added rather than the verb silently no-op'ing at
- * runtime. At runtime (only with untyped data that bypassed the type system)
- * it throws {@link UnknownActionError}.
- */
-function assertExhaustiveVerb(verb: never, currentState: string): never {
-  throw new UnknownActionError(verb as string, currentState);
 }
 
 // ─── Frame-emission helpers ────────────────────────────────────────────

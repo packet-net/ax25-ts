@@ -260,11 +260,11 @@ describe("ax25Spec50RepeatedConnectSabmReacknowledged", () => {
       await listener.dispose();
     },
   );
-  it("a second SABME after figc4.5's V(s) = V(a) arm runs the figure, not the re-ack", async () => {
-    // figc4.5 t14_sabme_received_yes answers a SABME in Timer Recovery with
-    // nothing outstanding but keeps V(r). Re-acknowledging a retry from there
-    // would leave this end's V(r) ahead of a peer at zero, so the window opens
-    // only when the answer left V(s) = V(a) = V(r) = 0.
+  it("a second SABME after figc4.5's V(s) = V(a) arm is re-acknowledged", async () => {
+    // figc4.5 answers a SABME in Timer Recovery with nothing outstanding and, in
+    // the 2.3 tables, returns the sequence variables to zero as the V(s) != V(a)
+    // arm always did (the 2.2 figure kept V(r), so a retry had to run the figure
+    // again). Both ends are at zero, so the peer's retry only needs its UA.
     const transport = new LoopbackTransport();
     const listener = new Ax25Listener(transport, { myCall: Local, t3Ms: 200 });
     await listener.start();
@@ -286,12 +286,12 @@ describe("ax25Spec50RepeatedConnectSabmReacknowledged", () => {
 
     transport.injectInbound(sabme({ destination: Local, source: Peer }));
     await waitFor(() => sent(transport).filter(isUa).length === 2, 5000, "the first SABME is answered");
-    expect(session.context.vr).toBe(1);
+    expect(session.context.vr).toBe(0);
 
     transport.injectInbound(sabme({ destination: Local, source: Peer }));
     await waitFor(() => sent(transport).filter(isUa).length === 3, 5000, "the second SABME is answered");
 
-    expect(signals.filter((s) => s.type === "DL_ERROR_indication")).toHaveLength(2);
+    expect(signals.filter((s) => s.type === "DL_ERROR_indication")).toHaveLength(1);
     await listener.dispose();
   });
   it("a DL-CONNECT request on the link the peer's call brought up keeps the window open", async () => {

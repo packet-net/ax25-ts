@@ -34,6 +34,17 @@ export interface Ax25SessionContext {
   vr: number;
   /** Retry counter (RC) — outstanding-poll retransmits. */
   rc: number;
+  /**
+   * Management data-link retry count, as figure C5.1 clears it (`AV := 0`).
+   * Used only when `ax25Spec126MdlRetryCountIsOneCounter` is off; with the
+   * quirk on, `AV`, `RC` and `AC` are the one counter {@link rc}.
+   */
+  av: number;
+  /**
+   * Management data-link retry count, as figure C5.2 tests it
+   * (`AC > NM201`). See {@link av}.
+   */
+  ac: number;
 
   // ─── Flags (§C4.3) ──────────────────────────────────────────────────
 
@@ -190,10 +201,6 @@ export function incrementSeq(ctx: Ax25SessionContext, value: number): number {
   return (value + 1) % modulus(ctx);
 }
 
-export function decrementSeq(ctx: Ax25SessionContext, value: number): number {
-  return (value + modulus(ctx) - 1) % modulus(ctx);
-}
-
 /**
  * True if `ns` is an *outstanding* (sent-but-not-yet-acknowledged) send sequence
  * number — i.e. it lies in the half-open window `[V(a), V(s))` in mod-N
@@ -238,6 +245,8 @@ export function createSessionContext(
     va: 0,
     vr: 0,
     rc: 0,
+    av: 0,
+    ac: 0,
     ownReceiverBusy: false,
     peerReceiverBusy: false,
     acknowledgePending: false,
@@ -273,6 +282,8 @@ export function resetState(ctx: Ax25SessionContext): void {
   ctx.va = 0;
   ctx.vr = 0;
   ctx.rc = 0;
+  ctx.av = 0;
+  ctx.ac = 0;
   ctx.ownReceiverBusy = false;
   ctx.peerReceiverBusy = false;
   ctx.acknowledgePending = false;
