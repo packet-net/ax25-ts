@@ -1,0 +1,51 @@
+name: package upgrades
+
+# Takes newer packages every night, and at once when packet-net/deps reports a new release of a
+# package this repo uses. What passes the tests is committed to main; a failed upgrade turns the
+# run red, and packet-net/deps raises an issue for it.
+
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  repository_dispatch:
+    types: [upstream-released]
+  workflow_dispatch:
+
+concurrency:
+  group: package-upgrades
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: upgrade packages
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      # The App's token, because a push made with the workflow's own token does not start ci.
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Upgrade, test and commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/upgrade-packages.sh
+      - name: Push
+        if: ${{ !cancelled() }}  # one upgrade may have passed where the other failed
+        run: |
+          [ -n "$(git log origin/main..HEAD)" ] || exit 0
+          git pull -q --rebase origin main
+          git push origin HEAD:main
